@@ -1,0 +1,64 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev shellcheck
+      - run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
+      - run: rustup default 1.92.0
+      - run: cargo fmt --all -- --check
+      - run: shellcheck install.sh packaging/*.sh profiles/export-runtime.sh tests/cli-smoke.sh
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --all-features
+      - run: cargo package --locked --allow-dirty
+
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev zstd
+      - run: rustup toolchain install 1.92.0 --profile minimal
+      - run: rustup default 1.92.0
+      - run: packaging/test-host.sh
+      - run: packaging/fetch-runtime.sh pdf "$RUNNER_TEMP/hlatex-runtime"
+      - name: Test native isolation and CLI preview
+        run: |
+          export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-runtime/runtime.tar"
+          export HLATEX_TEST_RUNSC="$RUNNER_TEMP/hlatex-runtime/gvisor/runsc"
+          cargo build --locked
+          target/debug/hlatex install-runtime --runtime-archive "$HLATEX_TEST_RUNTIME_ARCHIVE" --output "$RUNNER_TEMP/hlatex-installed"
+          export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-installed"
+          cargo test --locked -- --ignored --test-threads=1
+          export HLATEX_RUNTIME_ARCHIVE="$HLATEX_TEST_RUNTIME_ARCHIVE"
+          export HLATEX_RUNSC="$HLATEX_TEST_RUNSC"
+          target/debug/hlatex doctor --runtime-root "$HLATEX_RUNTIME_ARCHIVE/rootfs"
+          tests/cli-smoke.sh target/debug/hlatex
+      - name: Check XeLaTeX and bibliography builds
+        run: |
+          packaging/fetch-runtime.sh academic "$RUNNER_TEMP/hlatex-academic"
+          export HLATEX_PROFILE=tl-xe-academic-1
+          export HLATEX_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-academic/runtime.tar"
+          export HLATEX_RUNSC="$RUNNER_TEMP/hlatex-academic/gvisor/runsc"
+          target/debug/hlatex build tests/fixtures/arabic/main.tex --output "$RUNNER_TEMP/arabic.pdf"
+          target/debug/hlatex build tests/fixtures/bibindex/main.tex --output "$RUNNER_TEMP/bibindex.pdf"

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 3 ]]; then
+    printf 'Usage: %s hlatex|scrip TAG OUTPUT_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+product=$1
+case "$product" in hlatex|scrip) ;; *) exit 2 ;; esac
+version=$(cargo metadata --locked --format-version 1 --no-deps |
+    jq -er --arg product "$product" '.packages[] | select(.name == $product) | .version')
+[[ $2 == "v$version" ]]
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+stage=$work/package
+mkdir -p "$stage/bin" "$stage/licenses" "$3"
+output=$(realpath "$3")
+asset=$product-linux-x86_64.tar.gz
+sources=$product-dependency-sources.tar.gz
+install -m 755 "${CARGO_TARGET_DIR:-target}/release/$product" "$stage/bin/$product"
+install -m 644 LICENSE README.md "$stage"
+printf '%s\n' "$version" >"$stage/VERSION"
+rustdoc="$(rustc --print sysroot)/share/doc/rust"
+cp -R "$rustdoc/licenses" "$stage/licenses/rust"
+cp "$rustdoc/COPYRIGHT-library.html" "$stage/licenses/rust/"
+if [[ $product == scrip ]]; then
+    install -Dm 644 packaging/io.github.MohamedElashri.scrip.desktop \
+        "$stage/share/applications/io.github.MohamedElashri.scrip.desktop"
+fi
+
+cargo vendor --locked --versioned-dirs "$work/dependencies" >"$work/config.toml"
+for dependency in "$work"/dependencies/*; do
+    name=${dependency##*/}
+    while IFS= read -r -d '' file; do
+        install -Dm 644 "$file" "$stage/licenses/$name/${file#"$dependency/"}"
+    done < <(find "$dependency" -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'copyright*' \) -print0)
+done
+
+tar -czf "$output/$asset" -C "$stage" .
+tar -czf "$output/$sources" -C "$work" dependencies
+(cd "$output" && sha256sum "$asset" "$sources" >SHA256SUMS)

@@ -1,0 +1,13 @@
+[Unit]
+Description=hlatex preview engine (%i)
+
+[Service]
+Type=notify
+StateDirectory=hlatex/%i
+StateDirectoryMode=0700
+EnvironmentFile=%E/hlatex/%i.env
+ExecStart=%h/.local/bin/hlatex --profile %i serve --state-dir ${STATE_DIRECTORY} --live-checkpoints --preview-cpus 2 --systemd-notify
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

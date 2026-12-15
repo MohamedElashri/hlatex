@@ -1,0 +1,545 @@
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{BuildError, ErrorCode, Sha256Digest, Stage};
+use crate::profile::{JobLimits, LIMITS};
+use crate::snapshot::{Snapshot, portable_relative};
+
+use super::{Cancellation, Feedback, MIB, Runner, completed, storage_error};
+
+pub(super) const RENDER_SCRIPT: &str = include_str!("render.sh");
+const PNG_CAP: usize = 64 * 1024 * 1024;
+const MAX_PIXELS: u64 = 16_000_000;
+pub(super) const MAX_RGB_PIXELS: u64 = 3_000_000;
+const DPI: u16 = 96;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RenderedPage {
+    pub physical_page: usize,
+    pub dpi: u16,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: Sha256Digest,
+    pub mapping: PageMapping,
+    #[serde(default)]
+    pub tex_ms: Option<u64>,
+    #[serde(default)]
+    pub render_ms: u64,
+    #[serde(default)]
+    pub encode_ms: Option<u64>,
+    #[serde(default)]
+    pub total_ms: u64,
+    #[serde(default)]
+    pub combined: bool,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub chapter_draft: bool,
+    #[serde(default)]
+    pub(crate) title_draft: bool,
+    #[serde(default)]
+    pub checkpoint: bool,
+    #[serde(skip)]
+    pub(crate) checkpoint_replay: bool,
+    #[serde(skip)]
+    pub(crate) png: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageMapping {
+    Source,
+    FirstPage,
+}
+
+/// A checked full-page raster for clients that can display packed RGB.
+pub enum PreviewImage {
+    Png(Vec<u8>),
+    Rgb {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    #[cfg(feature = "texyon-preview")]
+    Rgba {
+        pixels: std::sync::Arc<[u8]>,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl Runner {
+    pub(crate) fn preview(
+        &self,
+        snapshot: &Snapshot,
+        seed: Option<&Feedback>,
+        anchor: Option<&Anchor>,
+        policy: (JobLimits, bool),
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let deadline = Instant::now() + Duration::from_millis(policy.0.wall_ms);
+        self.preview_until(snapshot, seed, anchor, deadline, policy, cancellation)
+    }
+
+    pub(crate) fn preview_chapter_draft(
+        &self,
+        snapshot: &Snapshot,
+        wrapper: Vec<u8>,
+        seed: Option<&Feedback>,
+        anchor: &Anchor,
+        limits: JobLimits,
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms.max(4000));
+        let unit = snapshot.preview_root(wrapper, self.profile())?;
+        let mut page = self.preview_until(
+            &unit,
+            seed,
+            Some(anchor),
+            deadline,
+            (limits, true),
+            cancellation,
+        )?;
+        page.unit = Some(anchor.path.clone());
+        page.chapter_draft = true;
+        Ok(page)
+    }
+
+    pub(crate) fn preview_title_draft(
+        &self,
+        snapshot: &Snapshot,
+        wrapper: Vec<u8>,
+        limits: JobLimits,
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms.max(4000));
+        let unit = snapshot.preview_root(wrapper, self.profile())?;
+        let mut page =
+            self.preview_until(&unit, None, None, deadline, (limits, true), cancellation)?;
+        page.title_draft = true;
+        Ok(page)
+    }
+
+    pub(crate) fn initial_preview_image(
+        &self,
+        snapshot: &Snapshot,
+        limits: JobLimits,
+        cancellation: &Cancellation,
+    ) -> Result<PreviewImage, BuildError> {
+        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+        let pass = self.tex(snapshot, None, limits, deadline, cancellation, Some(""))?;
+        let (output, range) = pass.raster.expect("combined raster");
+        let (page, payload) = split_raster(&output[range])?;
+        if page != 1 {
+            return Err(miss("renderer returned a different first page"));
+        }
+        if payload.starts_with(b"P6\n") {
+            let (width, height, rgb) = rgb_pixels(payload)?;
+            if width > 4096 || height > 4096 {
+                return encode_rgb_image(width, height, rgb).map(PreviewImage::Png);
+            }
+            Ok(PreviewImage::Rgb {
+                pixels: rgb.to_vec(),
+                width,
+                height,
+            })
+        } else {
+            png_dimensions(payload)?;
+            Ok(PreviewImage::Png(payload.to_vec()))
+        }
+    }
+
+    fn preview_until(
+        &self,
+        snapshot: &Snapshot,
+        seed: Option<&Feedback>,
+        anchor: Option<&Anchor>,
+        deadline: Instant,
+        (limits, combined): (JobLimits, bool),
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let started = Instant::now();
+        if combined && self.profile().engine() != "lualatex" {
+            let input_arg = sync_anchor(snapshot, anchor)?;
+            let pass = self.tex(
+                snapshot,
+                seed,
+                limits,
+                deadline,
+                cancellation,
+                Some(&input_arg),
+            )?;
+            let (output, range) = pass.raster.expect("combined raster");
+            let mut page = read_render(&output[range], anchor, started, true)?;
+            if let Some((tex_ms, render_ms)) = pass.raster_timing {
+                page.tex_ms = Some(tex_ms);
+                page.render_ms = render_ms;
+            }
+            return Ok(page);
+        }
+        let pass = self.tex(snapshot, seed, limits, deadline, cancellation, None)?;
+        let tex_ms = started.elapsed().as_millis() as u64;
+        let mut page = self.render_until(
+            snapshot,
+            pass.artifacts[0].bytes(),
+            pass.artifacts[3].bytes(),
+            anchor,
+            deadline,
+            cancellation,
+        )?;
+        page.tex_ms = Some(tex_ms);
+        page.total_ms = started.elapsed().as_millis() as u64;
+        Ok(page)
+    }
+
+    pub(crate) fn render_until(
+        &self,
+        snapshot: &Snapshot,
+        pdf: &[u8],
+        synctex: &[u8],
+        anchor: Option<&Anchor>,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        self.render_focus_until(
+            pdf,
+            synctex,
+            anchor.map(|anchor| (anchor, snapshot.file(&anchor.path))),
+            deadline,
+            cancellation,
+        )
+    }
+
+    pub(crate) fn render_focus_until(
+        &self,
+        pdf: &[u8],
+        synctex: &[u8],
+        focus: Option<(&Anchor, Option<&[u8]>)>,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let started = Instant::now();
+        let input_arg = match focus {
+            Some((anchor, bytes)) => sync_argument(anchor, bytes)?,
+            None => String::new(),
+        };
+        let stdout = self.rasterize(pdf, Some(synctex), &input_arg, deadline, cancellation)?;
+        read_render(&stdout, focus.map(|(anchor, _)| anchor), started, false)
+    }
+
+    pub(crate) fn raster_page_number(
+        &self,
+        pdf: &[u8],
+        page: usize,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<u8>, BuildError> {
+        let started = Instant::now();
+        let stdout = self.rasterize(pdf, None, &format!("page:{page}"), deadline, cancellation)?;
+        let rendered = read_render(&stdout, None, started, false)?;
+        if rendered.physical_page != page {
+            return Err(miss("renderer returned a different page"));
+        }
+        Ok(rendered.png)
+    }
+
+    fn rasterize(
+        &self,
+        pdf: &[u8],
+        synctex: Option<&[u8]>,
+        input_arg: &str,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<u8>, BuildError> {
+        let input = self.job_dir("hlatex-page-input-")?;
+        let source = input.path().join("input");
+        fs::create_dir(&source).map_err(storage_error)?;
+        fs::set_permissions(&source, Permissions::from_mode(0o755)).map_err(storage_error)?;
+        fs::write(source.join("main.pdf"), pdf).map_err(storage_error)?;
+        if let Some(synctex) = synctex {
+            fs::write(source.join("main.synctex.gz"), synctex).map_err(storage_error)?;
+        }
+        let limits = JobLimits {
+            memory_bytes: 512 * MIB,
+            scratch_bytes: 32 * MIB,
+            ..LIMITS.preview
+        };
+        let control = input.path().join("control");
+        fs::create_dir(&control).map_err(storage_error)?;
+        fs::set_permissions(&control, Permissions::from_mode(0o755)).map_err(storage_error)?;
+        fs::write(control.join("render.sh"), RENDER_SCRIPT).map_err(storage_error)?;
+        let spec = self.spec(
+            &source,
+            Some(&control),
+            &[
+                "/bin/sh",
+                "/mnt/render.sh",
+                "/src/main.pdf",
+                input_arg,
+                "rgb",
+            ],
+            limits,
+        );
+        let result =
+            completed(self.launch(input, spec, limits, deadline, cancellation, PNG_CAP)?).map_err(
+                |error| {
+                    if error.code == ErrorCode::SandboxFailed {
+                        miss(&format!(
+                            "page mapping or rasterization failed: {}",
+                            error.message
+                        ))
+                    } else {
+                        error
+                    }
+                },
+            )?;
+        if result.stdout.truncated {
+            return Err(miss("page raster exceeded the byte limit"));
+        }
+        Ok(result.stdout.data)
+    }
+}
+
+fn sync_anchor(snapshot: &Snapshot, anchor: Option<&Anchor>) -> Result<String, BuildError> {
+    match anchor {
+        Some(anchor) => sync_argument(anchor, snapshot.file(&anchor.path)),
+        None => Ok(String::new()),
+    }
+}
+
+pub(super) fn read_render(
+    stdout: &[u8],
+    anchor: Option<&Anchor>,
+    started: Instant,
+    combined: bool,
+) -> Result<RenderedPage, BuildError> {
+    let (page, payload) = split_raster(stdout)?;
+    let (png, encode_ms) = if payload.starts_with(b"P6\n") {
+        let start = Instant::now();
+        let png = encode_rgb(payload)?;
+        (png, Some(start.elapsed().as_millis() as u64))
+    } else {
+        (payload.to_vec(), None)
+    };
+    rendered_png(page, png, anchor, started, combined, encode_ms)
+}
+
+fn split_raster(stdout: &[u8]) -> Result<(usize, &[u8]), BuildError> {
+    let end = stdout
+        .iter()
+        .take(6)
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(|| miss("renderer returned no page index"))?;
+    let page = std::str::from_utf8(&stdout[..end])
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|page| (1..=10_000).contains(page))
+        .ok_or_else(|| miss("renderer returned an invalid page index"))?;
+    Ok((page, &stdout[end + 1..]))
+}
+
+pub(super) fn rendered_png(
+    page: usize,
+    png: Vec<u8>,
+    anchor: Option<&Anchor>,
+    started: Instant,
+    combined: bool,
+    encode_ms: Option<u64>,
+) -> Result<RenderedPage, BuildError> {
+    let (width, height) = png_dimensions(&png)?;
+    let elapsed = started.elapsed().as_millis() as u64;
+    Ok(RenderedPage {
+        physical_page: page,
+        dpi: DPI,
+        width,
+        height,
+        sha256: Sha256Digest::of(&png),
+        mapping: if anchor.is_some() {
+            PageMapping::Source
+        } else {
+            PageMapping::FirstPage
+        },
+        unit: None,
+        chapter_draft: false,
+        title_draft: false,
+        checkpoint: false,
+        checkpoint_replay: false,
+        tex_ms: None,
+        render_ms: elapsed,
+        encode_ms,
+        total_ms: elapsed,
+        combined,
+        png,
+    })
+}
+
+pub(super) fn sandbox_timings(bytes: &[u8]) -> Option<(u64, u64)> {
+    fn millis(value: &str) -> Option<u64> {
+        let (seconds, centiseconds) = value.split_once('.')?;
+        if centiseconds.len() != 2 || !centiseconds.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        seconds
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1000)?
+            .checked_add(centiseconds.parse::<u64>().ok()? * 10)
+    }
+
+    let mut stamps = std::str::from_utf8(bytes)
+        .ok()?
+        .split_ascii_whitespace()
+        .map(millis);
+    let tex_start = stamps.next()??;
+    let tex_end = stamps.next()??;
+    let render_start = stamps.next()??;
+    let render_end = stamps.next()??;
+    if stamps.next().is_some() || render_start < tex_end {
+        return None;
+    }
+    Some((
+        tex_end.checked_sub(tex_start)?,
+        render_end.checked_sub(render_start)?,
+    ))
+}
+
+fn sync_argument(anchor: &Anchor, bytes: Option<&[u8]>) -> Result<String, BuildError> {
+    let column = source_column(anchor, bytes)?;
+    Ok(format!("{}:{column}:/src/{}", anchor.line, anchor.path))
+}
+
+pub(super) fn source_column(anchor: &Anchor, bytes: Option<&[u8]>) -> Result<usize, BuildError> {
+    if !portable_relative(&anchor.path) || anchor.line == 0 || anchor.column == 0 {
+        return Err(miss("invalid source focus"));
+    }
+    let data = bytes.ok_or_else(|| miss("source focus is absent from the snapshot"))?;
+    let line = data
+        .split(|byte| *byte == b'\n')
+        .nth(anchor.line as usize - 1)
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .ok_or_else(|| miss("source line is absent or invalid UTF-8"))?;
+    line.char_indices()
+        .map(|(index, _)| index + 1)
+        .chain([line.len() + 1])
+        .nth(anchor.column as usize - 1)
+        .ok_or_else(|| miss("source column is outside the line"))
+}
+
+fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), BuildError> {
+    if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
+        return Err(miss("renderer returned an invalid PNG header"));
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().expect("checked length"));
+    let height = u32::from_be_bytes(bytes[20..24].try_into().expect("checked length"));
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(miss("renderer returned an oversized page"));
+    }
+    Ok((width, height))
+}
+
+fn encode_rgb(ppm: &[u8]) -> Result<Vec<u8>, BuildError> {
+    let (width, height, rgb) = rgb_pixels(ppm)?;
+    encode_rgb_image(width, height, rgb)
+}
+
+fn rgb_pixels(ppm: &[u8]) -> Result<(u32, u32, &[u8]), BuildError> {
+    // Poppler emits exactly P6, dimensions, and maxval 255 on separate lines.
+    let invalid = || miss("renderer returned invalid RGB data");
+    let ppm = ppm.strip_prefix(b"P6\n").ok_or_else(invalid)?;
+    let header = &ppm[..ppm.len().min(61)];
+    let end = header
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(invalid)?;
+    let (width, height) = std::str::from_utf8(&header[..end])
+        .ok()
+        .and_then(|line| line.split_once(' '))
+        .and_then(|(width, height)| Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?)))
+        .ok_or_else(invalid)?;
+    let pixels = u64::from(width) * u64::from(height);
+    let rgb = ppm[end + 1..].strip_prefix(b"255\n").ok_or_else(invalid)?;
+    if pixels == 0 || pixels > MAX_RGB_PIXELS || rgb.len() != pixels as usize * 3 {
+        return Err(invalid());
+    }
+    Ok((width, height, rgb))
+}
+
+pub(super) fn encode_rgb_image(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, BuildError> {
+    let mut png = Vec::new();
+    let encode = (|| -> Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        // Preserve the density metadata emitted by the pinned Poppler PNG renderer.
+        let pixels_per_meter = u32::from(DPI) * 10_000 / 254;
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: pixels_per_meter,
+            yppu: pixels_per_meter,
+            unit: png::Unit::Meter,
+        }));
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgb)?;
+        writer.finish()
+    })();
+    encode.map_err(|_| miss("could not encode the preview PNG"))?;
+    Ok(png)
+}
+
+fn miss(message: &str) -> BuildError {
+    BuildError::new(Stage::Pdf, ErrorCode::InvalidPdf, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_timing_requires_ordered_sandbox_clock_readings() {
+        assert_eq!(
+            sandbox_timings(b"21.90 22.20 22.21 22.29\n"),
+            Some((300, 80))
+        );
+        assert_eq!(sandbox_timings(b"21.90 22.20 22.19 22.29\n"), None);
+        assert_eq!(sandbox_timings(b"21.90 21.89 22.19 22.29\n"), None);
+        assert_eq!(sandbox_timings(b"21.9 22.20 22.21 22.29\n"), None);
+    }
+
+    #[test]
+    fn raw_raster_encoding_preserves_pixels_after_the_header() {
+        let frame = b"17\nP6\n2 1\n255\n\x0a\x00\x20\xff\x0a\x0d";
+        let page = read_render(frame, None, Instant::now(), false).unwrap();
+        assert_eq!((page.physical_page, page.width, page.height), (17, 2, 1));
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&page.png))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().pixel_dims.unwrap().xppu, 3779);
+        let mut pixels = [0; 6];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(pixels, [10, 0, 32, 255, 10, 13]);
+    }
+
+    #[test]
+    fn raw_raster_requires_a_bounded_exact_rgb_payload() {
+        for ppm in [
+            b"P6\n0 0\n255\n".as_slice(),
+            b"P6\n3000001 1\n255\n",
+            b"P6\n1 1\n65535\nabc",
+            b"P6\n1 1\n255\nab",
+            b"P6\n1 1\n255\nabcd",
+            b"P6\n4294967295 4294967295\n255\nabc",
+        ] {
+            assert!(encode_rgb(ppm).is_err(), "{ppm:?}");
+        }
+    }
+}

@@ -1,0 +1,41 @@
+{
+  "platform": "linux/amd64",
+  "recipe_sha256": "sha256:ca7aa8f0c9229d13aa8eb7b0dbfd742bd388486e2d7c4f297513f45debdbbc5c",
+  "debian_base_manifest": "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d",
+  "debian_snapshot_cutoff": "20261212T000000Z",
+  "images": {
+    "runtime": {
+      "manifest": "sha256:243caa40970cb221dfa31cb6a1803005fbc041895322bd463a3bc3e38da6397f",
+      "packages_sha256": "sha256:2c5517c67cacd265be3c1c4c289c9d118f8ee6e6508948e11c717bc4691fb4bd",
+      "archive_sha256": "56956b921c61dea802cc40d0ed3930cf081d37e31a2e5faa2ff5697be91a50cc",
+      "archive_bytes": 529623040
+    },
+    "reference": {
+      "manifest": "sha256:c2e2f32a97bfcd996da842db189c686bc647e95eb118d892648539b24ad555d8",
+      "packages_sha256": "sha256:e9976f345052d1e5bc38e09de4342031a66aeaef737a6a97d604efac7f5076db"
+    }
+  },
+  "gvisor": {
+    "release": "20261207.4",
+    "platform": "systrap",
+    "archive_sha512": "f28c69c5312596b0fcb828158cb95476b58178b0062372f0c0ac3081bb2597316d2341ff2659fcc2c01f89c4d9dfde2e667ca8624af903c25f79fcb8bd2c4bf8",
+    "runsc_sha256": "22d81b723a1be7c99c40fb0a569f981f85159d6d4e57d1d41bca8e5206d9a8c4",
+    "sidecars": {
+      "gvisor-proc-umounter": "b3bbbaef5ddc62084e5febd19d3acca14f3d42b2a25d8552fb40def699467019",
+      "gvisor-sentry-prewarmer": "f042cd65806680fd109d18d588c52a97c4f56eb4270d3b2033dce74e6049e672",
+      "gvisor_sentry": "1aba587bbbacf06ddfe57d9471869ab6208e7295dcb140665108cee37625a8d7",
+      "runsc-fd-parking": "03af90d07ea466c10ecc3e3ba839b2a59540959dd3286aea3886917cba850c11"
+    }
+  },
+  "runtime_files": {
+    "/var/lib/texmf/web2c/pdftex/pdflatex.fmt": "sha256:7cd69249456338cae14855d24e530b90d8373fbc2dd44e0391e00137c56f4320",
+    "/usr/bin/pdflatex": "sha256:d0668e4e5c4f2eb213bb189e735e54d84542275bca29433ceaa687c1bf4e9ab2",
+    "/usr/bin/bibtex": "sha256:49a89e493c2604e33fea9a44d580927def644f763a87db3f2f96b3afbce71d18",
+    "/usr/bin/synctex": "sha256:7b7389670c44c406b12c67f4d89ee7b69a61574991fbb68844c3a15e60cf591c",
+    "/usr/bin/pdfinfo": "sha256:a1a371340d7b76e7d501da9136cc9256dfdb9cbdf09300520d7a3b4465343e67",
+    "/usr/bin/pdftotext": "sha256:7fe3559cac3ba61dd93650a1ba90499b9fc488184ef8d0f2f1305ddf52c0378b",
+    "/usr/bin/pdftoppm": "sha256:f22d753dfb4c31c9f0198d608982dac5b06a3c5d9a08d7d9bf0c6004f08a1a56"
+  },
+  "font_and_map_inventory_sha256": "5629ee2410b520576179246ddba8e03e77c37b495902fec8045a196f4cd142bc",
+  "fontconfig_paths_sha256": "b2e24553ead578392887de5387f678a1a3d47a986d3b1d82ab2ef3e052d079d2"
+}

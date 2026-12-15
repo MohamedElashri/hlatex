@@ -1,0 +1,16 @@
+\documentclass{hlatexjournal}
+\usepackage{hlatexfixture,tikz}
+\usepackage[backend=biber,sorting=nyt]{biblatex}
+\usepackage{makeidx}
+\addbibresource{refs.bib}
+\makeindex
+\begin{document}
+\section{Measured quantities}\label{sec:quantities}
+A second reference appears in the source first \autocite{zeta}.
+The alphabetical bibliography starts with \textcite{alpha}.
+A \fixtureterm{detector}\index{detector} measures the quantity $x^2 + y^2$.
+See section~\ref{sec:quantities} and figure~\ref{fig:calibration} for the definition.
+\input{figures/diagram}
+\printbibliography
+\printindex
+\end{document}
