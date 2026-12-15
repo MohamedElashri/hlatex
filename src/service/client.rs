@@ -14,12 +14,12 @@ use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 
 use crate::export::ClientDestination;
-use crate::model::{BuildError, ErrorCode, Sha256Digest, Stage};
+use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::runner::Anchor;
 use crate::snapshot::{EntryContent, Snapshot, SnapshotManifest};
 
 use super::hosted::{DRAFT_REQUEST_BYTES, DraftRequest};
-use super::{BLOB_BATCH_BYTES, BLOB_BATCH_FILES, BLOB_RECORD_HEADER, HostedDraft};
+use super::{BLOB_BATCH_BYTES, BLOB_BATCH_FILES, BLOB_RECORD_HEADER, HostedDraft, PreviewPosition};
 
 #[derive(Deserialize)]
 struct Head {
@@ -168,6 +168,35 @@ pub async fn verified_page(
         return Err(failure("verified page returned an invalid PNG"));
     }
     Ok(png)
+}
+
+/// Look up the source location under a point on the current verified page.
+pub async fn verified_source(
+    socket: &Path,
+    project: &str,
+    position: PreviewPosition,
+) -> Result<Option<Location>, BuildError> {
+    let PreviewPosition {
+        revision,
+        snapshot,
+        page,
+        x,
+        y,
+    } = position;
+    let path = format!(
+        "/v1/projects/source?revision={revision}&snapshot={snapshot}&page={page}&x={x}&y={y}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let response = exchange(socket, project, Method::GET, &path, Bytes::new()).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(failure(
+                "PDF-to-source navigation requires hlatex 0.2 or newer",
+            ));
+        }
+        decode(response).await
+    })
+    .await
+    .map_err(|_| timeout_error())?
 }
 
 enum RequestMode<'a> {

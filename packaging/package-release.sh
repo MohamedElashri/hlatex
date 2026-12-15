@@ -23,9 +23,20 @@ printf '%s\n' "$version" >"$stage/VERSION"
 rustdoc="$(rustc --print sysroot)/share/doc/rust"
 cp -R "$rustdoc/licenses" "$stage/licenses/rust"
 cp "$rustdoc/COPYRIGHT-library.html" "$stage/licenses/rust/"
-if [[ $product == scrip ]]; then
+if [[ $product == hlatex ]]; then
+    jq -er '["runtime-" + (.debian_snapshot_cutoff | split("T")[0]),
+        .gvisor.release, .gvisor.archive_sha512] | join(" ")' profiles/academic-xe.lock.json >"$stage/RUNTIME"
+else
+    engine_tag=$(cargo metadata --locked --format-version 1 --no-deps |
+        jq -er '.packages[] | select(.name == "scrip") |
+            .dependencies[] | select(.name == "hlatex") |
+            .source | capture("[?&]tag=(?<tag>v[0-9][0-9a-zA-Z.-]*)$").tag')
+    printf '%s\n' "$engine_tag" >"$stage/HLATEX_VERSION"
     install -Dm 644 packaging/io.github.MohamedElashri.scrip.desktop \
         "$stage/share/applications/io.github.MohamedElashri.scrip.desktop"
+    if [[ -f docs/scrip.webp ]]; then
+        install -Dm 644 docs/scrip.webp "$stage/docs/scrip.webp"
+    fi
 fi
 
 cargo vendor --locked --versioned-dirs "$work/dependencies" >"$work/config.toml"

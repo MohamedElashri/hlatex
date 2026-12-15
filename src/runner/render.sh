@@ -5,6 +5,9 @@ set -eu
 pdf=$1
 anchor=$2
 format=${3:-png}
+if [ "${anchor#edit:}" != "$anchor" ]; then
+    exec /usr/bin/synctex edit -o "${anchor#edit:}:$pdf"
+fi
 render_tmp=$(/usr/bin/mktemp -d /tmp/hlatex-raster.XXXXXXXX)
 page=1
 if [ "${anchor#page:}" != "$anchor" ]; then

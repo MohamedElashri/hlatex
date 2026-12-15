@@ -32,3 +32,7 @@ url=https://storage.googleapis.com/gvisor/releases/release/$release/x86_64/gviso
 printf '%s  %s\n' "$(jq -er .gvisor.archive_sha512 "$lock")" "$work/gvisor.tar.zstd" |
     sha512sum --strict --check
 tar --zstd -xf "$work/gvisor.tar.zstd" -C "$2/gvisor" --no-same-owner
+if [[ ${HLATEX_KEEP_DOWNLOADS:-0} == 1 ]]; then
+    mv "$work/runtime.tar.gz" "$2/$1.tar.gz"
+    mv "$work/gvisor.tar.zstd" "$2/gvisor.tar.zstd"
+fi

@@ -127,7 +127,7 @@ impl ErrorCode {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Location {
     pub path: String,
     pub line: Option<u32>,

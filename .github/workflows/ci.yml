@@ -56,9 +56,13 @@ jobs:
           tests/cli-smoke.sh target/release/hlatex
       - name: Check XeLaTeX and bibliography builds
         run: |
-          packaging/fetch-runtime.sh academic "$RUNNER_TEMP/hlatex-academic"
+          HLATEX_KEEP_DOWNLOADS=1 packaging/fetch-runtime.sh academic "$RUNNER_TEMP/hlatex-academic"
           export HLATEX_PROFILE=tl-xe-academic-1
           export HLATEX_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-academic/runtime.tar"
           export HLATEX_RUNSC="$RUNNER_TEMP/hlatex-academic/gvisor/runsc"
           target/release/hlatex build tests/fixtures/arabic/main.tex --output "$RUNNER_TEMP/arabic.pdf"
           target/release/hlatex build tests/fixtures/bibindex/main.tex --output "$RUNNER_TEMP/bibindex.pdf"
+      - name: Test rootless installation, resume, and upgrade
+        run: |
+          HLATEX_TEST_DOWNLOADS="$RUNNER_TEMP/hlatex-academic" \
+            packaging/test-installer.sh target/release/hlatex

@@ -31,7 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::build::{converge, exact_key};
-use crate::model::{BuildError, ErrorCode, Sha256Digest, Stage};
+use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::profile::{JobLimits, LIMITS, Profile};
 use crate::runner::{Anchor, Cancellation, Feedback, MAX_CHECKPOINT_SOURCE, RenderedPage, Runner};
 use crate::snapshot::{
@@ -346,6 +346,7 @@ async fn run(
     let router = Router::new()
         .route("/v1/projects/head", get(head))
         .route("/v1/projects/page", get(verified_page))
+        .route("/v1/projects/source", get(verified_source))
         .route("/v1/projects/focus", post(verified_focus))
         .route("/v1/projects/draft", post(hosted::request))
         .route("/v1/blobs/{digest}", put(upload))
@@ -619,6 +620,87 @@ async fn verified_page(
         png,
     )
         .into_response())
+}
+
+/// A point in a verified 96 DPI preview raster, measured from the top left.
+#[derive(Clone, Copy, Deserialize)]
+pub struct PreviewPosition {
+    pub revision: i64,
+    pub snapshot: Sha256Digest,
+    pub page: usize,
+    pub x: f64,
+    pub y: f64,
+}
+
+async fn verified_source(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(position): Query<PreviewPosition>,
+) -> ApiResult<Json<Option<Location>>> {
+    let project = project(&headers)?;
+    let head = app
+        .store
+        .verified_head(&project, position.snapshot)?
+        .filter(|head| head.revision == position.revision)
+        .ok_or_else(|| {
+            ApiError::conflict("the requested revision is no longer the verified head")
+        })?;
+    if !(1..=head.pages.min(10_000)).contains(&position.page)
+        || ![position.x, position.y]
+            .into_iter()
+            .all(|coordinate| (0.0..=16_000_000.0).contains(&coordinate))
+    {
+        return Err(ApiError::bad("position is outside the verified document"));
+    }
+    let permit = app
+        .previews
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::busy("preview renderer is busy"))?;
+    let worker = app.clone();
+    let scope = project.clone();
+    let location = tokio::task::spawn_blocking(move || -> ApiResult<Option<Location>> {
+        let _permit = permit;
+        let pdf = worker.store.read_object(&scope, head.pdf, PDF_BYTES)?;
+        let map = worker
+            .store
+            .read_object(&scope, head.synctex, 32 * 1024 * 1024)?;
+        let location = worker
+            .runner
+            .source_at(&pdf, &map, position.page, (position.x, position.y))
+            .map_err(|error| ApiError::internal(error.message))?;
+        let Some(mut location) = location else {
+            return Ok(None);
+        };
+        let Some(contents) = worker
+            .store
+            .focus_source(&scope, head.revision, &location.path)?
+        else {
+            return Ok(None);
+        };
+        let Some(line) = location.line.and_then(|number| {
+            contents
+                .split(|byte| *byte == b'\n')
+                .nth(number as usize - 1)
+                .and_then(|line| std::str::from_utf8(line).ok())
+        }) else {
+            return Ok(None);
+        };
+        location.column = location.column.and_then(|column| {
+            let offset = column as usize - 1;
+            (offset <= line.len()).then(|| {
+                1 + line
+                    .char_indices()
+                    .take_while(|(index, _)| *index < offset)
+                    .count() as u32
+            })
+        });
+        Ok(Some(location))
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))??;
+    require_verified_head(&app, &project, position.snapshot, &head)?;
+    Ok(Json(location))
 }
 
 async fn view_page(

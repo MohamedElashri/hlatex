@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BuildError, ErrorCode, Sha256Digest, Stage};
+use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::profile::{JobLimits, LIMITS};
 use crate::snapshot::{Snapshot, portable_relative};
 
@@ -254,6 +254,29 @@ impl Runner {
         Ok(rendered.png)
     }
 
+    pub(crate) fn source_at(
+        &self,
+        pdf: &[u8],
+        synctex: &[u8],
+        page: usize,
+        pixels: (f64, f64),
+    ) -> Result<Option<Location>, BuildError> {
+        let to_points = 72.0 / f64::from(DPI);
+        let (x, y) = (pixels.0 * to_points, pixels.1 * to_points);
+        let output = self.rasterize(
+            pdf,
+            Some(synctex),
+            &format!("edit:{page}:{x:.3}:{y:.3}"),
+            Instant::now() + Duration::from_secs(3),
+            &Cancellation::default(),
+        );
+        match output {
+            Ok(output) => Ok(read_source_location(&output)),
+            Err(error) if error.code == ErrorCode::InvalidPdf => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn rasterize(
         &self,
         pdf: &[u8],
@@ -291,9 +314,14 @@ impl Runner {
             ],
             limits,
         );
+        let output_cap = if input_arg.starts_with("edit:") {
+            64 * 1024
+        } else {
+            PNG_CAP
+        };
         let result =
-            completed(self.launch(input, spec, limits, deadline, cancellation, PNG_CAP)?).map_err(
-                |error| {
+            completed(self.launch(input, spec, limits, deadline, cancellation, output_cap)?)
+                .map_err(|error| {
                     if error.code == ErrorCode::SandboxFailed {
                         miss(&format!(
                             "page mapping or rasterization failed: {}",
@@ -302,13 +330,47 @@ impl Runner {
                     } else {
                         error
                     }
-                },
-            )?;
+                })?;
         if result.stdout.truncated {
             return Err(miss("page raster exceeded the byte limit"));
         }
         Ok(result.stdout.data)
     }
+}
+
+fn read_source_location(stdout: &[u8]) -> Option<Location> {
+    let result = std::str::from_utf8(stdout)
+        .ok()?
+        .split_once("SyncTeX result begin")?
+        .1
+        .split_once("SyncTeX result end")?
+        .0;
+    for candidate in result.split("\nInput:").skip(1) {
+        let mut lines = candidate.lines();
+        let input = lines.next()?.trim_end_matches('\r');
+        let path = input.strip_prefix("/src/").unwrap_or(input);
+        let path = path.trim_start_matches("./");
+        if !portable_relative(path) {
+            continue;
+        }
+        let field = |key| {
+            candidate.lines().skip(1).find_map(|line| {
+                line.strip_prefix(key)?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+            })
+        };
+        if let Some(line) = field("Line:") {
+            return Some(Location {
+                path: path.into(),
+                line: Some(line),
+                column: field("Column:"),
+            });
+        }
+    }
+    None
 }
 
 fn sync_anchor(snapshot: &Snapshot, anchor: Option<&Anchor>) -> Result<String, BuildError> {
@@ -503,6 +565,21 @@ fn miss(message: &str) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inverse_sync_ignores_paths_outside_the_project() {
+        let output = b"SyncTeX result begin\nInput:/usr/share/texlive/class.cls\nLine:10\nColumn:-1\nInput:/src/./chapters/part.tex\nLine:12\nColumn:-1\nSyncTeX result end\n";
+        let location = read_source_location(output).unwrap();
+        assert_eq!(location.path, "chapters/part.tex");
+        assert_eq!(location.line, Some(12));
+        assert_eq!(location.column, None);
+        assert!(
+            read_source_location(
+                b"SyncTeX result begin\nInput:/src/../part.tex\nLine:1\nSyncTeX result end\n"
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn preview_timing_requires_ordered_sandbox_clock_readings() {
