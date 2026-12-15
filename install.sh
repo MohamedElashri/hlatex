@@ -105,8 +105,9 @@ install_product() {
     cat >"$work/$name/launch" <<'LAUNCH'
 #!/bin/sh
 set -eu
-name=${0##*/}
 release=$(dirname -- "$(readlink -f -- "$0")")
+name=${release##*/}
+name=${name%%-*}
 runtime=$release/../../runtimes/runtime-20261212
 : "${HLATEX_PROFILE:=tl-xe-academic-1}"
 export HLATEX_PROFILE

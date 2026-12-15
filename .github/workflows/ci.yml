@@ -46,19 +46,19 @@ jobs:
         run: |
           export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-runtime/runtime.tar"
           export HLATEX_TEST_RUNSC="$RUNNER_TEMP/hlatex-runtime/gvisor/runsc"
-          cargo build --locked
-          target/debug/hlatex install-runtime --runtime-archive "$HLATEX_TEST_RUNTIME_ARCHIVE" --output "$RUNNER_TEMP/hlatex-installed"
+          cargo build --release --locked
+          target/release/hlatex install-runtime --runtime-archive "$HLATEX_TEST_RUNTIME_ARCHIVE" --output "$RUNNER_TEMP/hlatex-installed"
           export HLATEX_TEST_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-installed"
-          cargo test --locked -- --ignored --test-threads=1
+          cargo test --release --locked -- --ignored --test-threads=1
           export HLATEX_RUNTIME_ARCHIVE="$HLATEX_TEST_RUNTIME_ARCHIVE"
           export HLATEX_RUNSC="$HLATEX_TEST_RUNSC"
-          target/debug/hlatex doctor --runtime-root "$HLATEX_RUNTIME_ARCHIVE/rootfs"
-          tests/cli-smoke.sh target/debug/hlatex
+          target/release/hlatex doctor --runtime-root "$HLATEX_RUNTIME_ARCHIVE/rootfs"
+          tests/cli-smoke.sh target/release/hlatex
       - name: Check XeLaTeX and bibliography builds
         run: |
           packaging/fetch-runtime.sh academic "$RUNNER_TEMP/hlatex-academic"
           export HLATEX_PROFILE=tl-xe-academic-1
           export HLATEX_RUNTIME_ARCHIVE="$RUNNER_TEMP/hlatex-academic/runtime.tar"
           export HLATEX_RUNSC="$RUNNER_TEMP/hlatex-academic/gvisor/runsc"
-          target/debug/hlatex build tests/fixtures/arabic/main.tex --output "$RUNNER_TEMP/arabic.pdf"
-          target/debug/hlatex build tests/fixtures/bibindex/main.tex --output "$RUNNER_TEMP/bibindex.pdf"
+          target/release/hlatex build tests/fixtures/arabic/main.tex --output "$RUNNER_TEMP/arabic.pdf"
+          target/release/hlatex build tests/fixtures/bibindex/main.tex --output "$RUNNER_TEMP/bibindex.pdf"
