@@ -59,12 +59,20 @@ Add `--focus chapters/results.tex:30` to preview the page mapped to that source 
 
 ## Embed in Rust
 
+Add a checkout of hlatex as a dependency in your application.
+
 ```toml
 [dependencies]
-hlatex = { git = "https://github.com/MohamedElashri/hlatex.git", tag = "v0.1.0" }
+hlatex = { path = "../hlatex" }
 ```
 
-Select a toolchain with [`Profile::resolve`](src/profile.rs), capture the project with [`Snapshot::capture`](src/snapshot.rs), and prepare the runtime with [`Runner::prepare`](src/runner/mod.rs). Use [`build::build`](src/build.rs) to export a PDF or the [service client](src/service/client.rs) to request previews.
+Set `HLATEX_RUNTIME_ARCHIVE` and `HLATEX_RUNSC` to the runtime and gVisor paths from your installation. Set `HLATEX_PROFILE` when using a XeLaTeX or LuaLaTeX runtime.
+
+```sh
+cargo run --release --example build_pdf -- paper/main.tex "$PWD/paper.pdf"
+```
+
+Reuse a [`Runner`](src/runner/mod.rs) across builds with the same profile. For an editor integration, use the [Rust service client](src/service/client.rs) or the [local socket API](docs/socket-api.md).
 
 ## Build from source
 

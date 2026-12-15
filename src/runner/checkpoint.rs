@@ -232,8 +232,10 @@ impl Checkpoint {
         self.worker.observe_request(request);
 
         let frame = self.line(6, deadline, cancellation)?;
+        crate::timing::elapsed("checkpoint.replay_to_raster_header", started);
         if frame == b"MISS\n" {
             self.worker.observe_request(None);
+            self.worker.trace_checkpoint_timings();
             return Ok(None);
         }
         let page = std::str::from_utf8(&frame[..frame.len() - 1])
@@ -257,15 +259,20 @@ impl Checkpoint {
             return Err(protocol_error("checkpoint returned an invalid RGB header"));
         }
         let mut pixels = vec![0; (width * height * 3) as usize];
+        let transfer = Instant::now();
         self.worker.read(&mut pixels, deadline, cancellation)?;
+        crate::timing::elapsed("checkpoint.raster_transfer", transfer);
         let mut done = [0; 5];
+        let rollback = Instant::now();
         self.worker.read(&mut done, deadline, cancellation)?;
+        crate::timing::elapsed("checkpoint.rollback", rollback);
         self.worker.observe_request(None);
         if &done != b"DONE\n" {
             return Err(protocol_error(
                 "checkpoint did not confirm output restoration",
             ));
         }
+        self.worker.trace_checkpoint_timings();
         if request.is_some_and(Cancellation::is_cancelled) {
             return Ok(None);
         }

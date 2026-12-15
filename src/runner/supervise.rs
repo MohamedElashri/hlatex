@@ -135,6 +135,11 @@ fn capture_stream(
     let mut stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let mut stderr = Stream::new(stderr_cap);
+    if stdout.hash.is_some() {
+        // Let tar read ahead while the parent hashes the full archive stream.
+        // Restricted hosts may keep the default pipe size.
+        let _ = rustix::pipe::fcntl_setpipe_size(&stdout_pipe, 1024 * 1024);
+    }
 
     let outcome: io::Result<Stop> = (|| {
         nonblocking(&stdout_pipe)?;
@@ -474,6 +479,24 @@ impl Resident {
 
     pub(super) fn observe_request(&mut self, request: Option<&Cancellation>) {
         self.request = request.cloned();
+    }
+
+    pub(super) fn trace_checkpoint_timings(&mut self) {
+        if !crate::timing::enabled() {
+            return;
+        }
+        self.drain_diagnostics();
+        let tail = String::from_utf8_lossy(&self.diagnostic_tail);
+        if let Some((tex, raster)) = tail.lines().rev().find_map(|line| {
+            let (tex, raster) = line
+                .strip_prefix("HLATEX timings tex=")?
+                .split_once(" render=")?;
+            Some((tex.parse::<u32>().ok()?, raster.parse::<u32>().ok()?))
+        }) {
+            crate::timing::milliseconds("checkpoint.guest_tex", f64::from(tex));
+            crate::timing::milliseconds("checkpoint.guest_raster", f64::from(raster));
+        }
+        self.diagnostic_tail.clear();
     }
 
     fn signal_superseded(&mut self) -> Result<(), BuildError> {

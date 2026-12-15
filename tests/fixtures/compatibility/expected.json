@@ -1,0 +1,10 @@
+{
+  "ccr": {
+    "pages": 2,
+    "text_sha256": "1b7857b19e91585b22969800980ffa013818395e0556f709a9b21478176592d0"
+  },
+  "patras": {
+    "pages": 16,
+    "text_sha256": "5dbdae1a699f7daefd8b27e672940a3778a0822397f0ca46b1d483ca664f0dfb"
+  }
+}

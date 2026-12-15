@@ -19,7 +19,17 @@ use crate::runner::Anchor;
 use crate::snapshot::{EntryContent, Snapshot, SnapshotManifest};
 
 use super::hosted::{DRAFT_REQUEST_BYTES, DraftRequest};
-use super::{BLOB_BATCH_BYTES, BLOB_BATCH_FILES, BLOB_RECORD_HEADER, HostedDraft, PreviewPosition};
+use super::{
+    BLOB_BATCH_BYTES, BLOB_BATCH_FILES, BLOB_RECORD_HEADER, EngineInfo, HostedDraft,
+    PreviewPosition,
+};
+
+/// Identify the daemon and toolchain behind a local Unix socket.
+pub async fn engine_info(socket: &Path) -> Result<EngineInfo, BuildError> {
+    let response = exchange(socket, "info", Method::GET, "/v1/info", Bytes::new()).await?;
+    let bytes = checked(response, 4096).await?;
+    serde_json::from_slice(&bytes).map_err(failure)
+}
 
 #[derive(Deserialize)]
 struct Head {

@@ -69,6 +69,14 @@ struct App {
     notifications: tokio::sync::Notify,
 }
 
+/// Version and toolchain of the local daemon.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct EngineInfo {
+    pub protocol: u32,
+    pub version: String,
+    pub profile: String,
+}
+
 type AppState = Arc<App>;
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -286,10 +294,12 @@ fn serve_configured(
     }
     let map_error =
         |error: ApiError| BuildError::new(Stage::Runner, ErrorCode::StorageError, error.1);
+    let started = Instant::now();
     let directory = PrivateDirectory::open(root).map_err(map_error)?;
     let jobs = directory.jobs().map_err(map_error)?;
     Runner::recover_jobs(&jobs)?;
     let runner = Runner::prepare_in(profile, archive, runsc, cancellation, &jobs)?;
+    crate::timing::elapsed("service.prepare", started);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -307,6 +317,7 @@ async fn run(
     features: Features,
     cancellation: &Cancellation,
 ) -> ApiResult<()> {
+    let started = Instant::now();
     let socket = directory.root.join("service.sock");
     if let Ok(metadata) = fs::symlink_metadata(&socket) {
         if !metadata.file_type().is_socket() || metadata.uid() != directory.uid {
@@ -344,6 +355,7 @@ async fn run(
         notifications: tokio::sync::Notify::new(),
     });
     let router = Router::new()
+        .route("/v1/info", get(engine_info))
         .route("/v1/projects/head", get(head))
         .route("/v1/projects/page", get(verified_page))
         .route("/v1/projects/source", get(verified_source))
@@ -395,6 +407,7 @@ async fn run(
     if let Some(hosted) = features.hosted {
         let _ = hosted.send(HostedPreviews(Arc::downgrade(&state)));
     }
+    crate::timing::elapsed("service.bind", started);
     eprintln!("hlatex is listening at {}", socket.display());
     axum::serve(
         OwnerListener {
@@ -548,6 +561,14 @@ fn digest(text: &str) -> ApiResult<Sha256Digest> {
 struct HeadQuery {
     metadata: Option<bool>,
     chapter: Option<String>,
+}
+
+async fn engine_info(State(app): State<AppState>) -> Json<EngineInfo> {
+    Json(EngineInfo {
+        protocol: 1,
+        version: crate::VERSION.into(),
+        profile: app.runner.profile().id().into(),
+    })
 }
 
 async fn head(
@@ -1418,7 +1439,13 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
         {
             return None;
         }
-        let key = checkpoint::Key::candidate(project, &snapshot, focus, feedback)?;
+        let key = checkpoint::Key::candidate(
+            project,
+            &lease.manifest,
+            snapshot.file(&focus.path)?,
+            focus,
+            feedback,
+        )?;
         let permit = pool.admit(&key)?;
         Some(prepare_checkpoint(
             app,
@@ -1499,7 +1526,7 @@ fn prepare_checkpoint(
         app.checkpoints
             .as_ref()
             .expect("enabled checkpoint pool")
-            .prepare(&app.runner, plan, reference, app.preview_limits);
+            .prepare(&app.runner, plan, reference, app.preview_limits, None);
     });
     result
 }

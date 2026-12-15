@@ -75,13 +75,14 @@ impl HostedFrame {
 pub(super) struct DraftState {
     stopped: bool,
     active: Option<Cancellation>,
+    warming: Option<Cancellation>,
 }
 
 impl DraftState {
     pub(super) fn stop(&mut self) {
         self.stopped = true;
-        if let Some(active) = &self.active {
-            active.cancel();
+        for token in self.active.iter().chain(&self.warming) {
+            token.cancel();
         }
     }
 }
@@ -159,6 +160,121 @@ impl HostedPreviews {
             }))
         })
         .await
+    }
+
+    /// Qualify a chapter checkpoint in the background after a verified view.
+    /// Dropping the future cancels an in-progress qualification.
+    pub async fn prewarm_chapter(
+        &self,
+        project: String,
+        snapshot: Snapshot,
+        mut focus: Anchor,
+    ) -> bool {
+        let Some(app) = self.0.upgrade() else {
+            return false;
+        };
+        if focus.path == snapshot.manifest().root {
+            return false;
+        }
+        // A newly opened chapter starts at its first line. Prepare the earliest
+        // supported boundary so the same worker can serve edits further down.
+        if focus.line < 5 {
+            focus.line = 5;
+            focus.column = 1;
+        }
+        let cancellation = CancelOnDrop(Cancellation::default());
+        let worker_token = cancellation.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let app = &app;
+            let token = &worker_token;
+            let manifest = remote_manifest(app, &project, snapshot.manifest())?;
+            let head = app
+                .store
+                .verified_head(&project, manifest.snapshot_sha256)
+                .ok()??;
+            let wrapper = chapter::draft(&snapshot, &focus)?;
+            let seed = preview_feedback(app, &project, head.revision.checked_add(1)?, &manifest)
+                .ok()?
+                .map(|(_, seed)| seed);
+            let pool = app.checkpoints.as_ref()?;
+            let key = checkpoint::Key::candidate(
+                &project,
+                &manifest,
+                snapshot.file(&focus.path)?,
+                &focus,
+                seed.as_ref(),
+            )?;
+            let Some(_permit) = pool.admit(&key) else {
+                return Some(pool.contains(&key));
+            };
+            token.check().ok()?;
+            snapshot.check_current_source().ok()?;
+            {
+                let mut state = app.hosted_drafts.lock().ok()?;
+                if state.stopped || token.is_cancelled() {
+                    return None;
+                }
+                state.warming = Some(token.clone());
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let limits = crate::profile::JobLimits {
+                wall_ms: super::CHECKPOINT_REFERENCE_MS,
+                ..app.preview_limits
+            };
+            let preparation = checkpoint::Preparation {
+                key: key.clone(),
+                snapshot: snapshot.clone(),
+                wrapper: wrapper.clone(),
+                focus: focus.clone(),
+                feedback: seed.clone(),
+            };
+            let reference = move || {
+                if let Ok(page) = app.runner.preview_chapter_draft(
+                    &snapshot,
+                    wrapper,
+                    seed.as_ref(),
+                    &focus,
+                    limits,
+                    token,
+                ) && !token.is_cancelled()
+                {
+                    let _ = send.send(checkpoint::Reference {
+                        page: page.physical_page,
+                        digest: page.sha256,
+                        total_ms: page.total_ms,
+                    });
+                }
+            };
+            if app.parallel_checkpoint_warmup {
+                std::thread::scope(|scope| {
+                    scope.spawn(reference);
+                    pool.prepare(
+                        &app.runner,
+                        preparation,
+                        receive,
+                        app.preview_limits,
+                        Some(token),
+                    );
+                });
+            } else {
+                reference();
+                pool.prepare(
+                    &app.runner,
+                    preparation,
+                    receive,
+                    app.preview_limits,
+                    Some(token),
+                );
+            }
+            app.hosted_drafts.lock().ok()?.warming = None;
+            crate::timing::elapsed("checkpoint.prewarm", started);
+            Some(!token.is_cancelled() && pool.contains(&key))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     }
 
     async fn draft_with_format(

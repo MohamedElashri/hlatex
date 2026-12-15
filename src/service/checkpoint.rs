@@ -156,7 +156,8 @@ impl Key {
 
     pub(super) fn candidate(
         project: &str,
-        snapshot: &Snapshot,
+        manifest: &SnapshotManifest,
+        source: &[u8],
         focus: &Anchor,
         feedback: Option<&Feedback>,
     ) -> Option<Self> {
@@ -166,8 +167,7 @@ impl Key {
         if preceding < 4 {
             return None;
         }
-        let bytes = snapshot.file(&focus.path)?;
-        let boundary = bytes
+        let boundary = source
             .iter()
             .enumerate()
             .filter(|(_, byte)| **byte == b'\n')
@@ -176,9 +176,9 @@ impl Key {
             + 1;
         Self::at(
             project,
-            snapshot.manifest(),
+            manifest,
             &focus.path,
-            &bytes[..boundary],
+            &source[..boundary],
             feedback,
             false,
         )
@@ -238,6 +238,13 @@ impl Pool {
             preparation: Arc::new(Semaphore::new(1)),
             stop: Cancellation::default(),
         }
+    }
+
+    pub(super) fn contains(&self, key: &Key) -> bool {
+        self.state
+            .try_lock()
+            .ok()
+            .is_some_and(|state| state.ready_for(&key.project).any(|ready| ready.key == *key))
     }
 
     pub(super) fn warm_for(&self, project: &str, chapter: &str) -> bool {
@@ -395,7 +402,9 @@ impl Pool {
         plan: Preparation,
         reference: std::sync::mpsc::Receiver<Reference>,
         limits: JobLimits,
+        request: Option<&Cancellation>,
     ) {
+        let cancellation = request.unwrap_or(&self.stop);
         let result = (|| {
             let (worker, page) = runner
                 .start_checkpoint(
@@ -408,7 +417,7 @@ impl Pool {
                         title: plan.key.title,
                     },
                     limits,
-                    &self.stop,
+                    cancellation,
                 )
                 .and_then(|mut worker| {
                     let source = plan
@@ -420,7 +429,7 @@ impl Pool {
                         plan.key.prefix_len,
                         &plan.focus,
                         Duration::from_millis(MAX_TURN_MS),
-                        &self.stop,
+                        cancellation,
                         None,
                     )?;
                     Ok((worker, page))
@@ -448,7 +457,9 @@ impl Pool {
         })();
         if let Ok(mut state) = self.state.lock() {
             match result {
-                Ok(Some((worker, budget, page))) if !self.stop.is_cancelled() => {
+                Ok(Some((worker, budget, page)))
+                    if !self.stop.is_cancelled() && !cancellation.is_cancelled() =>
+                {
                     let mut ready = Ready {
                         key: plan.key,
                         worker,
@@ -461,6 +472,9 @@ impl Pool {
                     drop(previous);
                 }
                 result => {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
                     if matches!(&result, Err(error) if error.code == ErrorCode::Cancelled) {
                         return;
                     }
@@ -530,7 +544,14 @@ mod tests {
         let key = |prefix: &[u8], line: &[u8]| {
             fs::write(&chapter, [prefix, line].concat()).unwrap();
             let snapshot = Snapshot::capture(root, "main.tex", &profile).unwrap();
-            Key::candidate("book", &snapshot, &focus, None).unwrap()
+            Key::candidate(
+                "book",
+                snapshot.manifest(),
+                snapshot.file(&focus.path).unwrap(),
+                &focus,
+                None,
+            )
+            .unwrap()
         };
         let first = key(prefix, b"editable text");
         assert_eq!(first.prefix_len, prefix.len());

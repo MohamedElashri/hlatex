@@ -11,5 +11,9 @@ pub mod runner;
 pub mod service;
 pub mod snapshot;
 
+/// Version of the engine linked into this process.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 mod export;
 mod fs;
+mod timing;

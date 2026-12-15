@@ -276,7 +276,9 @@ impl Runner {
         manifest.validate(&self.profile)?;
         let work = self.job_dir("hlatex-pass-")?;
         let source = work.path().join("project");
+        let materialize = Instant::now();
         snapshot.materialize(&source)?;
+        crate::timing::elapsed("sandbox.materialize", materialize);
         let mounts = work.path().join("control");
         fs::create_dir(&mounts).map_err(storage_error)?;
         fs::set_permissions(&mounts, Permissions::from_mode(0o755)).map_err(storage_error)?;
@@ -335,7 +337,16 @@ impl Runner {
         } else {
             wire::WIRE_CAP
         };
+        let launch = Instant::now();
         let job = self.launch(work, spec, limits, deadline, cancellation, cap)?;
+        crate::timing::elapsed(
+            if render_anchor.is_some() {
+                "sandbox.combined_preview"
+            } else {
+                "sandbox.tex_pass"
+            },
+            launch,
+        );
         let captured = completed(job)?;
         if captured.stdout.truncated {
             return Err(runner_error(

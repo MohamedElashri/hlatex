@@ -22,6 +22,66 @@ fn fixture(source: &Path, profile: &Profile, text: &str) -> Snapshot {
 }
 
 #[test]
+#[ignore = "requires the locked academic XeLaTeX runtime and rootless gVisor"]
+fn native_xelatex_first_page_matches_the_complete_pdf() {
+    let profile = Profile::resolve("tl-xe-academic-1").unwrap();
+    let runner = native(&profile);
+    let project = tempfile::tempdir().unwrap();
+    let snapshot = fixture(
+        project.path(),
+        &profile,
+        r"\documentclass{article}
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Pagella}
+\begin{document}
+The first page contains text and \(x^2\).
+\newpage
+The second page is part of the complete document.
+\end{document}
+",
+    );
+    let token = Cancellation::default();
+    let limits = JobLimits {
+        wall_ms: 8_000,
+        ..LIMITS.preview
+    };
+    let draft = match runner
+        .initial_preview_image(&snapshot, limits, &token)
+        .unwrap()
+    {
+        preview::PreviewImage::Png(png) => png,
+        preview::PreviewImage::Rgb {
+            pixels,
+            width,
+            height,
+        } => preview::encode_rgb_image(width, height, &pixels).unwrap(),
+        #[cfg(feature = "texyon-preview")]
+        preview::PreviewImage::Rgba { .. } => panic!("expected a XeLaTeX raster"),
+    };
+    let complete = runner
+        .run_pass(&snapshot, Budget::Verification, &token)
+        .unwrap();
+    assert_eq!(complete.pages.len(), 2);
+    let pdf = complete
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == "pdf")
+        .unwrap();
+    let first = runner
+        .raster_page_number(
+            pdf.bytes(),
+            1,
+            Instant::now() + Duration::from_secs(8),
+            &token,
+        )
+        .unwrap();
+    assert!(
+        draft == first,
+        "first-page pixels differ from the complete XeLaTeX PDF"
+    );
+}
+
+#[test]
 #[ignore = "requires the locked image and a host with rootless gVisor and cgroup v2"]
 fn native_pass_reports_real_artifacts_and_document_errors() {
     let profile = Profile::resolve(DEFAULT_PROFILE).unwrap();

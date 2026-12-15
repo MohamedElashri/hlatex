@@ -134,11 +134,18 @@ impl Runner {
     pub(crate) fn initial_preview_image(
         &self,
         snapshot: &Snapshot,
-        limits: JobLimits,
+        mut limits: JobLimits,
         cancellation: &Cancellation,
     ) -> Result<PreviewImage, BuildError> {
+        // A short startup overrun should still produce provisional pixels before
+        // the first complete, multipass verification.
+        limits.wall_ms = limits.wall_ms.max(2_500);
         let deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
         let pass = self.tex(snapshot, None, limits, deadline, cancellation, Some(""))?;
+        if let Some((tex, raster)) = pass.raster_timing {
+            crate::timing::milliseconds("first_page.guest_tex", tex as f64);
+            crate::timing::milliseconds("first_page.guest_raster", raster as f64);
+        }
         let (output, range) = pass.raster.expect("combined raster");
         let (page, payload) = split_raster(&output[range])?;
         if page != 1 {
@@ -185,6 +192,8 @@ impl Runner {
             if let Some((tex_ms, render_ms)) = pass.raster_timing {
                 page.tex_ms = Some(tex_ms);
                 page.render_ms = render_ms;
+                crate::timing::milliseconds("preview.guest_tex", tex_ms as f64);
+                crate::timing::milliseconds("preview.guest_raster", render_ms as f64);
             }
             return Ok(page);
         }

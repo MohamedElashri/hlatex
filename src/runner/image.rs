@@ -46,14 +46,23 @@ impl Runtime {
                 format!("cannot locate runsc: {error}"),
             )
         })?;
-        let stage_tools = || Self::stage_tools(profile, &source_runsc, work.path(), cancellation);
+        let stage_tools = || {
+            let started = Instant::now();
+            let tools = Self::stage_tools(profile, &source_runsc, work.path(), cancellation)?;
+            crate::timing::elapsed("runtime.stage_gvisor", started);
+            Ok::<_, BuildError>(tools)
+        };
         let prepare_root = || {
+            let started = Instant::now();
             if fs::symlink_metadata(archive).is_ok_and(|entry| entry.is_dir()) {
                 let root = installed_root(archive)?;
                 authenticate_root(profile, &root, cancellation)?;
+                crate::timing::elapsed("runtime.authenticate_root", started);
                 Ok(root)
             } else {
-                extract(profile, archive, work.path(), cancellation)
+                let root = extract(profile, archive, work.path(), cancellation)?;
+                crate::timing::elapsed("runtime.extract_archive", started);
+                Ok(root)
             }
         };
         let (target_runsc, rootfs) = std::thread::scope(|scope| {
