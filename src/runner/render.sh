@@ -5,6 +5,9 @@ set -eu
 pdf=$1
 anchor=$2
 format=${3:-png}
+if [ "$anchor" = "text" ]; then
+    exec /usr/bin/pdftotext -bbox -enc UTF-8 "$pdf" -
+fi
 if [ "${anchor#edit:}" != "$anchor" ]; then
     exec /usr/bin/synctex edit -o "${anchor#edit:}:$pdf"
 fi

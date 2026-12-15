@@ -7,6 +7,7 @@ pub mod client;
 mod fast_preview;
 mod hosted;
 mod raster_cache;
+mod search;
 mod store;
 
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ use crate::snapshot::{
     EntryContent, Snapshot, SnapshotManifest, portable_relative, snapshot_digest,
 };
 pub use hosted::{HostedDraft, HostedFrame, HostedImage, HostedPreviews};
+pub use search::{PdfMatch, PdfSearch};
 use store::{Intent, Request, Reuse, SnapshotUpdate, Store, VerifiedHead, project_scope};
 
 const PDF_BYTES: u64 = 256 * 1024 * 1024;
@@ -61,6 +63,7 @@ struct App {
     previews: Arc<Semaphore>,
     hosted_drafts: Mutex<hosted::DraftState>,
     viewed_pages: Mutex<raster_cache::RasterCache>,
+    pdf_search: search::Cache,
     interactive: Semaphore,
     project_verifiers: Mutex<HashMap<String, Weak<Semaphore>>>,
     exports: Semaphore,
@@ -347,6 +350,7 @@ async fn run(
         previews: Arc::new(Semaphore::new(1)),
         hosted_drafts: Mutex::default(),
         viewed_pages: Mutex::default(),
+        pdf_search: search::Cache::default(),
         interactive: Semaphore::new(BACKGROUND_VERIFIERS as usize),
         project_verifiers: Mutex::new(HashMap::new()),
         exports: Semaphore::new(1),
@@ -358,6 +362,10 @@ async fn run(
         .route("/v1/info", get(engine_info))
         .route("/v1/projects/head", get(head))
         .route("/v1/projects/page", get(verified_page))
+        .route(
+            "/v1/projects/search",
+            post(search::search).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/projects/source", get(verified_source))
         .route("/v1/projects/focus", post(verified_focus))
         .route("/v1/projects/draft", post(hosted::request))

@@ -286,6 +286,20 @@ impl Runner {
         }
     }
 
+    pub(crate) fn pdf_text(
+        &self,
+        pdf: &[u8],
+        cancellation: &Cancellation,
+    ) -> Result<Vec<u8>, BuildError> {
+        self.rasterize(
+            pdf,
+            None,
+            "text",
+            Instant::now() + Duration::from_secs(15),
+            cancellation,
+        )
+    }
+
     fn rasterize(
         &self,
         pdf: &[u8],
@@ -323,10 +337,10 @@ impl Runner {
             ],
             limits,
         );
-        let output_cap = if input_arg.starts_with("edit:") {
-            64 * 1024
-        } else {
-            PNG_CAP
+        let output_cap = match input_arg {
+            "text" => 16 * MIB as usize,
+            anchor if anchor.starts_with("edit:") => 64 * 1024,
+            _ => PNG_CAP,
         };
         let result =
             completed(self.launch(input, spec, limits, deadline, cancellation, output_cap)?)
@@ -341,7 +355,7 @@ impl Runner {
                     }
                 })?;
         if result.stdout.truncated {
-            return Err(miss("page raster exceeded the byte limit"));
+            return Err(miss("PDF view exceeded the byte limit"));
         }
         Ok(result.stdout.data)
     }

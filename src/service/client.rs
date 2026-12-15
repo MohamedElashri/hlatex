@@ -24,6 +24,41 @@ use super::{
     PreviewPosition,
 };
 
+/// Search text and locate matches in the current verified PDF.
+pub async fn search_pdf(
+    socket: &Path,
+    project: &str,
+    revision: i64,
+    snapshot: Sha256Digest,
+    query: &str,
+) -> Result<super::PdfSearch, BuildError> {
+    let request = super::search::Request {
+        revision,
+        snapshot,
+        query: Cow::Borrowed(query),
+    };
+    let body = serde_json::to_vec(&request).map_err(failure)?;
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let mut connection = JoinSet::new();
+        let response = exchange_response(
+            socket,
+            project,
+            Method::POST,
+            "/v1/projects/search",
+            body.into(),
+            Some(&mut connection),
+        )
+        .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(failure("The connected engine does not support PDF search"));
+        }
+        let bytes = checked(response, 256 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(failure)
+    })
+    .await
+    .map_err(|_| timeout_error())?
+}
+
 /// Identify the daemon and toolchain behind a local Unix socket.
 pub async fn engine_info(socket: &Path) -> Result<EngineInfo, BuildError> {
     let response = exchange(socket, "info", Method::GET, "/v1/info", Bytes::new()).await?;

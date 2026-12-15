@@ -26,6 +26,7 @@ a letter or digit. Digests are lowercase hexadecimal SHA-256 values.
 | `DELETE /v1/builds/{id}` | Request cancellation. Returns HTTP 204. |
 | `GET /v1/artifacts/{digest}` | Read a published artifact in the project. Its media type identifies PDF or PNG. |
 | `GET /v1/projects/page` | Pass `revision`, `snapshot`, and one-based `page`. Returns a PNG from the current verified interactive build. |
+| `POST /v1/projects/search` | Send JSON with `revision`, `snapshot`, and `query` (up to 256 UTF-8 bytes). Returns up to 100 text matches with excerpts, one-based pages, and 96 DPI coordinates. The `more` flag indicates additional matches. |
 | `GET /v1/projects/source` | Pass `revision`, `snapshot`, `page`, `x`, and `y`. Coordinates are pixels at 96 DPI from the top left. Returns a source location or JSON null. |
 
 A snapshot entry has `path`, numeric `mode`, numeric `mtime`, and `content`.
@@ -40,6 +41,7 @@ whose `data.artifact` identifies the PDF. `verified`, `failed`, and
 `cancelled` are terminal. Check event revision and snapshot against the
 editor's current source before displaying a result. Page and source requests
 return HTTP 409 if that revision is no longer the verified head.
+PDF search uses the same revision check and extracts text inside the sandbox.
 
 The [Rust service client](../src/service/client.rs) handles snapshot updates,
 event streaming, and artifact validation for callers using Rust.
