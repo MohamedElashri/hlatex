@@ -41,6 +41,11 @@ archive() {
         printf '%s\n' "$engine_tag" >"$work/stage/HLATEX_VERSION"
         install -Dm644 packaging/io.github.MohamedElashri.scrip.desktop \
             "$work/stage/share/applications/io.github.MohamedElashri.scrip.desktop"
+        install -Dm644 "$root/install.sh" "$work/stage/share/scrip/install.sh"
+        local icon=icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg
+        if [[ -f packaging/$icon ]]; then
+            install -Dm644 "packaging/$icon" "$work/stage/share/$icon"
+        fi
     fi
     tar -czf "$dir/$product-linux-x86_64.tar.gz" -C "$work/stage" .
     (cd "$dir" && sha256sum "$product-linux-x86_64.tar.gz" >SHA256SUMS)
@@ -119,9 +124,15 @@ if [[ -n $editor ]]; then
     sh "$root/install.sh" --with-scrip --version=v0.1.0
     previous=$(readlink "$HLATEX_BIN_DIR/scrip")
     sh "$root/install.sh" --with-scrip --version="v$editor_version"
-    test "$(readlink "$HLATEX_BIN_DIR/scrip")" != "$previous"
+    installed=$(readlink "$HLATEX_BIN_DIR/scrip")
+    test "$installed" != "$previous"
     test -x "$previous"
+    cmp "$root/install.sh" "${installed%/launch}/share/scrip/install.sh"
     "$HLATEX_BIN_DIR/scrip" --version
     desktop-file-validate "$XDG_DATA_HOME/applications/io.github.MohamedElashri.scrip.desktop"
+    if [[ -f packaging/icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg ]]; then
+        cmp packaging/icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg \
+            "$XDG_DATA_HOME/icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg"
+    fi
 fi
 printf 'Fresh install, interrupted download recovery, and upgrade passed.\n'

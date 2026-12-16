@@ -136,6 +136,10 @@ fn rejects_aliases_special_files_and_generated_state() {
         reject(ErrorCode::GeneratedCollision);
         fs::remove_file(source.join(path)).unwrap();
     }
+    write(&source, "K.tex", b"first");
+    write(&source, "K.tex", b"second");
+    reject(ErrorCode::DuplicatePath);
+    fs::remove_file(source.join("K.tex")).unwrap();
     write(&source, "assets/figure.pdf", b"input graphic");
     assert!(Snapshot::capture(&source, "main.tex", &profile).is_ok());
 }

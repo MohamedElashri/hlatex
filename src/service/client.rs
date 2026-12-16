@@ -202,7 +202,30 @@ pub async fn verified_page(
     snapshot: Sha256Digest,
     page: usize,
 ) -> Result<Bytes, BuildError> {
-    let path = format!("/v1/projects/page?revision={revision}&snapshot={snapshot}&page={page}");
+    document_page(socket, project, revision, snapshot, page, "page").await
+}
+
+/// Render a page from the current first-pass document while verification runs.
+pub async fn draft_document_page(
+    socket: &Path,
+    project: &str,
+    revision: i64,
+    snapshot: Sha256Digest,
+    page: usize,
+) -> Result<Bytes, BuildError> {
+    document_page(socket, project, revision, snapshot, page, "draft-page").await
+}
+
+async fn document_page(
+    socket: &Path,
+    project: &str,
+    revision: i64,
+    snapshot: Sha256Digest,
+    page: usize,
+    resource: &str,
+) -> Result<Bytes, BuildError> {
+    let path =
+        format!("/v1/projects/{resource}?revision={revision}&snapshot={snapshot}&page={page}");
     let png = tokio::time::timeout(Duration::from_secs(5), async {
         let response = exchange(socket, project, Method::GET, &path, Bytes::new()).await?;
         checked(response, 64 * 1024 * 1024).await
@@ -210,7 +233,7 @@ pub async fn verified_page(
     .await
     .map_err(|_| timeout_error())??;
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(failure("verified page returned an invalid PNG"));
+        return Err(failure("document page returned an invalid PNG"));
     }
     Ok(png)
 }
@@ -326,7 +349,7 @@ pub fn preview(
         .build()
         .map_err(failure)?;
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::time::timeout(build_timeout(snapshot), async {
             let (event, png) = receive(
                 socket,
                 project,
@@ -414,7 +437,7 @@ async fn watch(
     verify_only: bool,
     mut update: impl FnMut(PreviewPage, bool) + Send,
 ) -> Result<(), BuildError> {
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(build_timeout(snapshot), async {
         if let Some(page) = view_verified_focus(socket, project, snapshot, focus).await? {
             update(page, false);
             return Ok(());
@@ -521,12 +544,16 @@ pub async fn export_pdf(
     replace: bool,
 ) -> Result<(), BuildError> {
     let destination = ClientDestination::prepare(snapshot, output, replace, ".pdf")?;
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(build_timeout(snapshot), async {
         let (_, pdf) = receive(socket, project, snapshot, None, false, RequestMode::Export).await?;
         destination.publish(snapshot, &pdf)
     })
     .await
     .map_err(|_| timeout_error())?
+}
+
+fn build_timeout(snapshot: &Snapshot) -> Duration {
+    crate::profile::verification_timeout(&snapshot.manifest().profile) + Duration::from_secs(30)
 }
 
 fn timeout_error() -> BuildError {

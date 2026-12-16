@@ -44,6 +44,7 @@ pixels=$(/usr/bin/awk -v page="$page" '
     }
     END {if (seen != 1) exit 1; printf "%.0f\n", pixels}
 ' "$render_tmp/geometry") || { echo 'Invalid or oversized page geometry' >&2; exit 1; }
+/usr/bin/rm -r "$render_tmp"
 printf '%s\n' "$page"
 # Keep the worst-case RGB payload under 9 MB for the combined runner's tmpfs.
 if [ "$format" = rgb ] && [ "$pixels" -le 3000000 ]; then

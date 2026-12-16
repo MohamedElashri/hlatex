@@ -1,8 +1,8 @@
 # Academic preview runtime
 
-The runtime combines the pinned Debian academic runtime with a Poppler first-page helper and a separate TeXyoN process. Both helpers run inside the offline gVisor sandbox. Scrip uses TeXyoN for eligible chapter drafts after it warms the active chapter. Verification and PDF export use XeLaTeX.
+The runtime combines the pinned Debian academic runtime with a Poppler renderer and a separate TeXyoN process. Both helpers run inside the offline gVisor sandbox. Poppler renders the first page and can keep a PDF open while rendering pages for the continuous viewer. Scrip uses TeXyoN for eligible warm chapter drafts. Verification and PDF export use XeLaTeX.
 
-The source archive includes TeXyoN commit `e665e209408f4ce68ad5f5f5a156e0428d6dcd99`, its HarfBuzz submodule, the applied patch, the Cargo lockfile and dependency sources, and the MuPDF 1.24.9 source. TeXyoN with MuPDF is distributed under AGPL-3.0-or-later. See the included TeXyoN notices and licenses. The first-page helper links to Poppler from the academic runtime. [Base runtime and Debian sources][base] · [ICU 74 source][icu] · [TeX Live sources][texlive]
+The source archive includes TeXyoN commit `e665e209408f4ce68ad5f5f5a156e0428d6dcd99`, its HarfBuzz submodule, the applied patch, the Cargo lockfile and dependency sources, and the MuPDF 1.24.9 source. TeXyoN with MuPDF is distributed under AGPL-3.0-or-later. See the included TeXyoN notices and licenses. The page renderer links to Poppler from the academic runtime. [Base runtime and Debian sources][base] · [ICU 74 source][icu] · [TeX Live sources][texlive]
 
 To rebuild the executables, use the included patched TeXyoN tree and MuPDF source archive. Provide Poppler headers for the pinned `libpoppler.so.147` and that library from the Debian runtime. The TeXyoN build also needs ICU 74, Fontconfig, FreeType, Graphite2, libpng, zlib, OpenSSL, and the C and C++ toolchains.
 

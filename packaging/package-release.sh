@@ -19,6 +19,9 @@ asset=$product-linux-x86_64.tar.gz
 sources=$product-dependency-sources.tar.gz
 install -m 755 "${CARGO_TARGET_DIR:-target}/release/$product" "$stage/bin/$product"
 install -m 644 LICENSE README.md "$stage"
+if [[ -f CHANGELOG.md ]]; then
+    install -m 644 CHANGELOG.md "$stage"
+fi
 printf '%s\n' "$version" >"$stage/VERSION"
 rustdoc="$(rustc --print sysroot)/share/doc/rust"
 cp -R "$rustdoc/licenses" "$stage/licenses/rust"
@@ -34,6 +37,11 @@ else
     printf '%s\n' "$engine_tag" >"$stage/HLATEX_VERSION"
     install -Dm 644 packaging/io.github.MohamedElashri.scrip.desktop \
         "$stage/share/applications/io.github.MohamedElashri.scrip.desktop"
+    install -Dm 644 "$(dirname -- "$0")/../install.sh" "$stage/share/scrip/install.sh"
+    icon=icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg
+    if [[ -f packaging/$icon ]]; then
+        install -Dm644 "packaging/$icon" "$stage/share/$icon"
+    fi
     if [[ -f docs/scrip.webp ]]; then
         install -Dm 644 docs/scrip.webp "$stage/docs/scrip.webp"
     fi

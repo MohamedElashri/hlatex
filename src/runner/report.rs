@@ -13,7 +13,7 @@ const MAX_PIXELS: f64 = 16_000_000.0;
 const INSPECT_DPI: f64 = 144.0;
 pub(super) const LAST_PAGE_ARGUMENT: &str = "10000";
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Artifact {
     pub name: &'static str,
     pub size: usize,
@@ -43,6 +43,12 @@ impl Artifact {
             storage: Arc::clone(storage),
             range,
         }
+    }
+}
+
+impl AsRef<[u8]> for Artifact {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
     }
 }
 

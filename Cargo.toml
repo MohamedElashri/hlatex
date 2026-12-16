@@ -1,6 +1,6 @@
 [package]
 name = "hlatex"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/MohamedElashri/hlatex"
@@ -8,7 +8,7 @@ readme = "README.md"
 rust-version = "1.92"
 description = "Headless LaTeX compilation and preview engine"
 
-include = ["/src", "/tests", "/examples", "/docs/socket-api.md", "/profiles/*.lock.json", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = ["/src", "/tests", "/examples", "/docs/socket-api.md", "/profiles/*.lock.json", "/build.rs", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [features]
 texyon-preview = ["dep:rmp-serde", "dep:serde_bytes"]

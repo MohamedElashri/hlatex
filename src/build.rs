@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::export;
 use crate::model::{BuildError, ErrorCode, IdentityHash, Location, Sha256Digest, Stage};
-use crate::profile::LIMITS;
+use crate::profile::{LIMITS, verification_timeout};
 use crate::runner::{Artifact, Cancellation, Dependency, Feedback, Helper, Page, Runner};
 use crate::snapshot::Snapshot;
 
@@ -97,8 +97,18 @@ pub(crate) fn converge(
     snapshot: &Snapshot,
     cancellation: &Cancellation,
 ) -> Result<Candidate, BuildError> {
+    converge_observed(runner, snapshot, cancellation, |_| {})
+}
+
+pub(crate) fn converge_observed(
+    runner: &Runner,
+    snapshot: &Snapshot,
+    cancellation: &Cancellation,
+    first_pass: impl FnOnce(&Artifact),
+) -> Result<Candidate, BuildError> {
     let limits = LIMITS.verification;
-    let deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+    let deadline = Instant::now() + verification_timeout(runner.profile().id());
+    let job_deadline = || deadline.min(Instant::now() + Duration::from_millis(limits.wall_ms));
     let stem = snapshot
         .manifest()
         .root
@@ -113,11 +123,19 @@ pub(crate) fn converge(
     let mut trace = Vec::new();
     let mut dependencies = Vec::new();
     let mut known = HashSet::new();
+    let mut first_pass = Some(first_pass);
     for pass in 1..=MAX_PASSES {
         cancellation.check()?;
         let started = Instant::now();
         let turn = runner
-            .tex(snapshot, Some(&state), limits, deadline, cancellation, None)
+            .tex(
+                snapshot,
+                Some(&state),
+                limits,
+                job_deadline(),
+                cancellation,
+                None,
+            )
             .map_err(|mut error| {
                 error.pass = Some(pass);
                 error
@@ -131,6 +149,9 @@ pub(crate) fn converge(
             ));
         }
         let diagnostics = diagnostics(log.bytes(), pass)?;
+        if let Some(first_pass) = first_pass.take() {
+            first_pass(&turn.artifacts[0]);
+        }
         for dependency in turn.dependencies {
             if known.insert((
                 dependency.access,
@@ -185,7 +206,14 @@ pub(crate) fn converge(
                 }
                 helper_launches += 1;
                 runner
-                    .helper(backend, snapshot, &mut next, limits, deadline, cancellation)
+                    .helper(
+                        backend,
+                        snapshot,
+                        &mut next,
+                        limits,
+                        job_deadline(),
+                        cancellation,
+                    )
                     .map_err(|mut error| {
                         error.pass = Some(pass);
                         error

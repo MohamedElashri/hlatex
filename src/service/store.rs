@@ -117,7 +117,7 @@ pub(super) enum Intent {
     Export,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     pub snapshot: Sha256Digest,
@@ -148,6 +148,7 @@ pub(super) enum Reuse {
     Replay,
 }
 
+#[derive(Clone)]
 pub(super) struct Lease {
     pub manifest: SnapshotManifest,
     pub request: Request,
@@ -857,21 +858,22 @@ impl Store {
         lease: &Lease,
         page: &RenderedPage,
         seed: Option<Sha256Digest>,
-    ) -> ApiResult<()> {
+        draft_pages: Option<usize>,
+    ) -> ApiResult<bool> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         if current(&tx, project, id, lease.request.revision)? {
             let quality = "provisional";
             let grant = grant_page(&tx, project, id, page, quality)?;
-            event(
-                &tx,
-                id,
-                "page_ready",
-                page_event(lease, page, quality, false, seed, grant, None),
-            )?;
+            let mut payload = page_event(lease, page, quality, false, seed, grant, draft_pages);
+            if draft_pages.is_some() {
+                payload["scope"] = json!("document_draft");
+            }
+            event(&tx, id, "page_ready", payload)?;
             tx.commit()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn replay_page(

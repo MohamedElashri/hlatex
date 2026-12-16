@@ -223,6 +223,10 @@ if [ "$product" = scrip ]; then
     mkdir -p "$data/applications"
     desktop=io.github.MohamedElashri.scrip.desktop
     install -m 644 "$destination/share/applications/$desktop" "$data/applications/$desktop"
+    icon=icons/hicolor/scalable/apps/io.github.MohamedElashri.scrip.svg
+    if [ -f "$destination/share/$icon" ]; then
+        install -Dm644 "$destination/share/$icon" "$data/$icon"
+    fi
 fi
 printf 'Installed %s in %s.\n' "$product" "$bin"
 case ":$PATH:" in

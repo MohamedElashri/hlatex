@@ -140,13 +140,7 @@ impl SnapshotManifest {
                 "unsupported manifest schema or clock",
             ));
         }
-        if self.profile != profile.id() || self.profile_sha256 != profile.digest() {
-            return Err(BuildError::new(
-                Stage::Profile,
-                ErrorCode::IncompatibleProfile,
-                "manifest profile does not match the resolved profile",
-            ));
-        }
+        self.check_profile(profile)?;
         check_limits(self.entries.len(), self.source_bytes)?;
         let mut folded = HashSet::new();
         let mut directories = HashSet::new();
@@ -212,6 +206,18 @@ impl SnapshotManifest {
             ));
         }
         Ok(())
+    }
+
+    fn check_profile(&self, profile: &Profile) -> Result<(), BuildError> {
+        if self.profile == profile.id() && self.profile_sha256 == profile.digest() {
+            Ok(())
+        } else {
+            Err(BuildError::new(
+                Stage::Profile,
+                ErrorCode::IncompatibleProfile,
+                "manifest profile does not match the resolved profile",
+            ))
+        }
     }
 }
 
@@ -298,28 +304,45 @@ impl Snapshot {
         bytes: Vec<u8>,
         profile: &Profile,
     ) -> Result<(), BuildError> {
-        if self.file(path) == Some(bytes.as_slice()) {
-            return self.manifest.validate(profile);
+        let manifest = &mut self.manifest;
+        manifest.check_profile(profile)?;
+        if self
+            .files
+            .get(path)
+            .is_some_and(|current| current.as_ref() == bytes)
+        {
+            return Ok(());
         }
-        let mut entries = self.manifest.entries.clone();
-        let entry = entries
-            .iter_mut()
-            .find(|entry| entry.path == path && matches!(entry.content, EntryContent::File { .. }))
-            .ok_or_else(|| {
-                input_error(ErrorCode::InvalidPath, "buffer is outside the snapshot").at(path)
-            })?;
+        let invalid =
+            || input_error(ErrorCode::InvalidPath, "buffer is outside the snapshot").at(path);
+        let index = manifest
+            .entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .map_err(|_| invalid())?;
+        let entry = &mut manifest.entries[index];
+        let EntryContent::File {
+            bytes: previous_size,
+            ..
+        } = entry.content
+        else {
+            return Err(invalid());
+        };
+        let size = bytes.len() as u64;
+        let total = add_bytes(manifest.source_bytes - previous_size, size)?;
+        // All path, mode and clock metadata was validated when the snapshot was created.
         entry.content = EntryContent::File {
-            bytes: bytes.len() as u64,
+            bytes: size,
             sha256: Sha256Digest::of(&bytes),
         };
-        let manifest = SnapshotManifest::remote(
-            self.manifest.project_scope,
-            self.manifest.root.clone(),
-            entries,
-            profile,
-        )?;
+        manifest.source_bytes = total;
+        manifest.tree_sha256 = tree_digest(&manifest.entries);
+        manifest.snapshot_sha256 = snapshot_digest(
+            manifest.project_scope,
+            manifest.tree_sha256,
+            &manifest.root,
+            manifest.profile_sha256,
+        );
         self.files.insert(path.into(), bytes.into());
-        self.manifest = manifest;
         Ok(())
     }
 
@@ -822,7 +845,11 @@ fn validate_path(path: &str, root: &str, folded: &mut HashSet<String>) -> Result
         )
         .at(path));
     }
-    let key: String = path.chars().nfd().default_case_fold().nfd().collect();
+    let key = if path.is_ascii() {
+        path.to_ascii_lowercase()
+    } else {
+        path.chars().nfd().default_case_fold().nfd().collect()
+    };
     let name = key.rsplit('/').next().expect("split yields one part");
     let feedback = [
         ".aux",
@@ -1006,6 +1033,7 @@ mod tests {
         snapshot
             .replace_file("main.tex", "unsaved λ".as_bytes().to_vec(), &profile)
             .unwrap();
+        snapshot.manifest().validate(&profile).unwrap();
         assert_ne!(snapshot.manifest().snapshot_sha256, original);
         assert_eq!(snapshot.file("main.tex"), Some("unsaved λ".as_bytes()));
         assert_eq!(fs::read_to_string(&main).unwrap(), "on disk");
@@ -1021,6 +1049,24 @@ mod tests {
             snapshot.check_current_source().unwrap_err().code,
             ErrorCode::SourceChanged
         );
+    }
+
+    #[test]
+    fn editor_buffers_cannot_change_the_snapshot_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("main.tex"), "original").unwrap();
+        let profile = Profile::resolve(DEFAULT_PROFILE).unwrap();
+        let other = Profile::resolve("tl-xe-academic-1").unwrap();
+        let mut snapshot = Snapshot::capture(directory.path(), "main.tex", &profile).unwrap();
+        let manifest = snapshot.manifest().clone();
+        for contents in [b"original".as_slice(), b"modified"] {
+            let error = snapshot
+                .replace_file("main.tex", contents.to_vec(), &other)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::IncompatibleProfile);
+            assert_eq!(snapshot.manifest(), &manifest);
+            assert_eq!(snapshot.file("main.tex"), Some(b"original".as_slice()));
+        }
     }
 
     #[test]

@@ -75,6 +75,16 @@ pub const LIMITS: Limits = Limits {
     log_bytes_per_stream: 2 * MIB,
 };
 
+pub(crate) fn verification_timeout(profile: &str) -> std::time::Duration {
+    let ms = if profile == DEFAULT_PROFILE {
+        LIMITS.verification.wall_ms
+    } else {
+        // Expanded toolchains can spend much longer on each pass through a book.
+        180_000
+    };
+    std::time::Duration::from_millis(ms)
+}
+
 const FORMAT_PATH: &str = "/var/lib/texmf/web2c/pdftex/pdflatex.fmt";
 const TOOL_PATHS: &[&str] = &[
     "/usr/bin/pdflatex",

@@ -31,10 +31,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::build::{converge, exact_key};
+use crate::build::{converge_observed, exact_key};
 use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::profile::{JobLimits, LIMITS, Profile};
-use crate::runner::{Anchor, Cancellation, Feedback, MAX_CHECKPOINT_SOURCE, RenderedPage, Runner};
+use crate::runner::{
+    Anchor, Artifact, Cancellation, Feedback, MAX_CHECKPOINT_SOURCE, RasterWorker, RenderedPage,
+    Runner,
+};
 use crate::snapshot::{
     EntryContent, Snapshot, SnapshotManifest, portable_relative, snapshot_digest,
 };
@@ -61,8 +64,12 @@ struct App {
     store: Store,
     tokens: Mutex<HashMap<i64, Cancellation>>,
     previews: Arc<Semaphore>,
+    page_renders: Arc<Semaphore>,
     hosted_drafts: Mutex<hosted::DraftState>,
     viewed_pages: Mutex<raster_cache::RasterCache>,
+    raster_worker: Mutex<Option<(Sha256Digest, RasterWorker)>>,
+    draft_documents: Mutex<HashMap<String, DraftDocument>>,
+    draft_publishers: Arc<Semaphore>,
     pdf_search: search::Cache,
     interactive: Semaphore,
     project_verifiers: Mutex<HashMap<String, Weak<Semaphore>>>,
@@ -70,6 +77,15 @@ struct App {
     uploads: Semaphore,
     bursts: Mutex<HashMap<String, (Instant, i64)>>,
     notifications: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct DraftDocument {
+    build: i64,
+    revision: i64,
+    snapshot: Sha256Digest,
+    pages: usize,
+    pdf: Artifact,
 }
 
 /// Version and toolchain of the local daemon.
@@ -348,8 +364,12 @@ async fn run(
         store: Store::open(directory.root.clone())?,
         tokens: Mutex::new(HashMap::new()),
         previews: Arc::new(Semaphore::new(1)),
+        page_renders: Arc::new(Semaphore::new(1)),
         hosted_drafts: Mutex::default(),
         viewed_pages: Mutex::default(),
+        raster_worker: Mutex::default(),
+        draft_documents: Mutex::default(),
+        draft_publishers: Arc::new(Semaphore::new(BACKGROUND_VERIFIERS as usize)),
         pdf_search: search::Cache::default(),
         interactive: Semaphore::new(BACKGROUND_VERIFIERS as usize),
         project_verifiers: Mutex::new(HashMap::new()),
@@ -362,6 +382,7 @@ async fn run(
         .route("/v1/info", get(engine_info))
         .route("/v1/projects/head", get(head))
         .route("/v1/projects/page", get(verified_page))
+        .route("/v1/projects/draft-page", get(draft_page))
         .route("/v1/projects/verified", get(verified_details))
         .route(
             "/v1/projects/search",
@@ -685,6 +706,42 @@ async fn verified_page(
         .into_response())
 }
 
+async fn draft_page(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<VerifiedPageQuery>,
+) -> ApiResult<Response> {
+    let project = project(&headers)?;
+    let snapshot = digest(&query.snapshot)?;
+    let draft = app
+        .draft_documents
+        .lock()
+        .map_err(|_| ApiError::internal("draft document cache is unavailable"))?
+        .get(&project)
+        .filter(|draft| draft.revision == query.revision && draft.snapshot == snapshot)
+        .cloned()
+        .ok_or_else(|| ApiError::conflict("the document draft is no longer available"))?;
+    if !(1..=draft.pages).contains(&query.page) {
+        return Err(ApiError::bad("page is outside the draft document"));
+    }
+    let current = || -> ApiResult<()> {
+        if app.store.head_identity(&project)? != Some((query.revision, snapshot.to_string())) {
+            return Err(ApiError::conflict(
+                "a newer revision superseded the document draft",
+            ));
+        }
+        Ok(())
+    };
+    current()?;
+    let png = view_document_page(&app, &project, draft.pdf.sha256, query.page, || {
+        Ok(draft.pdf)
+    })
+    .await?
+    .0;
+    current()?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
+}
+
 /// A point in a verified 96 DPI preview raster, measured from the top left.
 #[derive(Clone, Copy, Deserialize)]
 pub struct PreviewPosition {
@@ -772,21 +829,47 @@ async fn view_page(
     pdf: Sha256Digest,
     page: usize,
 ) -> ApiResult<(Bytes, &'static str)> {
+    let scope = project.to_owned();
+    let worker = app.clone();
+    view_document_page(app, project, pdf, page, move || {
+        worker.store.read_object(&scope, pdf, PDF_BYTES)
+    })
+    .await
+}
+
+async fn view_document_page<Pdf: AsRef<[u8]> + Send + 'static>(
+    app: &AppState,
+    project: &str,
+    pdf: Sha256Digest,
+    page: usize,
+    load: impl FnOnce() -> ApiResult<Pdf> + Send + 'static,
+) -> ApiResult<(Bytes, &'static str)> {
     let key = raster_cache::Key {
         project: project.into(),
         pdf,
         target: raster_cache::Target::Page(page),
     };
-    let cached = app
-        .viewed_pages
-        .lock()
-        .ok()
-        .and_then(|mut cache| cache.get(&key));
-    if let Some(raster) = cached {
-        Ok((raster.png, "hit"))
-    } else {
-        let png = Bytes::from(render_verified_page(app, key.project.clone(), pdf, page).await?);
-        if let Ok(mut cache) = app.viewed_pages.lock() {
+    let cached = || app.viewed_pages.lock().ok()?.get(&key);
+    if let Some(raster) = cached() {
+        return Ok((raster.png, "hit"));
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_millis(1500),
+        app.page_renders.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::busy("PDF page renderer is busy"))?
+    .map_err(|_| ApiError::internal("PDF page renderer is unavailable"))?;
+    if let Some(raster) = cached() {
+        return Ok((raster.png, "hit"));
+    }
+    let worker = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let png = Bytes::from(
+            raster_document_page(&worker, pdf, page, load, &Cancellation::default())?.png,
+        );
+        if let Ok(mut cache) = worker.viewed_pages.lock() {
             cache.insert(
                 key,
                 raster_cache::Raster {
@@ -796,36 +879,42 @@ async fn view_page(
             );
         }
         Ok((png, "miss"))
-    }
-}
-
-async fn render_verified_page(
-    app: &AppState,
-    scope: String,
-    digest: Sha256Digest,
-    page: usize,
-) -> ApiResult<Vec<u8>> {
-    let permit = app
-        .previews
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::busy("preview renderer is busy"))?;
-    let worker = app.clone();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let pdf = worker.store.read_object(&scope, digest, PDF_BYTES)?;
-        worker
-            .runner
-            .raster_page_number(
-                &pdf,
-                page,
-                Instant::now() + Duration::from_secs(3),
-                &Cancellation::default(),
-            )
-            .map_err(|error| ApiError::internal(error.message))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
+}
+
+fn raster_document_page<Pdf: AsRef<[u8]>>(
+    app: &App,
+    digest: Sha256Digest,
+    page: usize,
+    load: impl FnOnce() -> ApiResult<Pdf>,
+    token: &Cancellation,
+) -> ApiResult<RenderedPage> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let render = |worker: &mut RasterWorker| worker.page(page, deadline, token);
+    let mut resident = app
+        .raster_worker
+        .lock()
+        .map_err(|_| ApiError::internal("page renderer is unavailable"))?;
+    if let Some((cached, worker)) = resident.as_mut()
+        && *cached == digest
+        && !worker.expired()
+        && let Ok(page) = render(worker)
+    {
+        return Ok(page);
+    }
+    resident.take();
+    let pdf = load()?;
+    if let Ok(mut worker) = app.runner.raster_worker(pdf.as_ref())
+        && let Ok(page) = render(&mut worker)
+    {
+        *resident = Some((digest, worker));
+        return Ok(page);
+    }
+    app.runner
+        .raster_page_number(pdf.as_ref(), page, deadline, token)
+        .map_err(|error| ApiError::internal(error.message))
 }
 
 #[derive(Deserialize)]
@@ -1267,6 +1356,11 @@ fn release_request(app: &App, project: &str, id: i64, token: &Cancellation) {
     if let Ok(mut tokens) = app.tokens.lock() {
         tokens.remove(&id);
     }
+    if let Ok(mut drafts) = app.draft_documents.lock()
+        && drafts.get(project).is_some_and(|draft| draft.build == id)
+    {
+        drafts.remove(project);
+    }
     remove_burst(app, project, id);
     app.notifications.notify_waiters();
 }
@@ -1279,7 +1373,7 @@ fn remove_burst(app: &App, project: &str, id: i64) {
     }
 }
 
-fn execute(app: &App, project: &str, id: i64, token: &Cancellation) -> ApiResult<()> {
+fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiResult<()> {
     let Some(lease) = app.store.start(project, id)? else {
         return Ok(());
     };
@@ -1321,7 +1415,23 @@ fn execute(app: &App, project: &str, id: i64, token: &Cancellation) -> ApiResult
         )?;
         return Ok(());
     }
-    match converge(&app.runner, &snapshot, token) {
+    let first_pass = |pdf: &Artifact| {
+        if lease.request.intent == Intent::Interactive
+            && lease.request.chapter_preview
+            && let Ok(permit) = app.draft_publishers.clone().try_acquire_owned()
+        {
+            let app = app.clone();
+            let project = project.to_owned();
+            let lease = lease.clone();
+            let token = token.clone();
+            let pdf = pdf.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _ = publish_document_draft(&app, &project, id, &lease, &token, pdf);
+            });
+        }
+    };
+    match converge_observed(&app.runner, &snapshot, token, first_pass) {
         Ok(candidate) => {
             app.store.retain(project, &candidate)?;
             let final_page = if lease.request.intent == Intent::Interactive {
@@ -1358,6 +1468,48 @@ fn execute(app: &App, project: &str, id: i64, token: &Cancellation) -> ApiResult
     Ok(())
 }
 
+fn publish_document_draft(
+    app: &App,
+    project: &str,
+    id: i64,
+    lease: &store::Lease,
+    token: &Cancellation,
+    pdf: Artifact,
+) -> ApiResult<()> {
+    let convert = |error: BuildError| ApiError::internal(error.message);
+    let pages = app
+        .runner
+        .inspect_pdf(pdf.bytes(), Instant::now() + Duration::from_secs(5), token)
+        .map_err(convert)?
+        .len();
+    if pages < 2 || token.is_cancelled() {
+        return Ok(());
+    }
+    let page = raster_document_page(app, pdf.sha256, 1, || Ok(&pdf), token)?;
+    app.store.save_object(project, page.sha256, &page.png)?;
+    let mut drafts = app
+        .draft_documents
+        .lock()
+        .map_err(|_| ApiError::internal("draft document cache is unavailable"))?;
+    if app
+        .store
+        .page(project, id, lease, &page, None, Some(pages))?
+    {
+        drafts.insert(
+            project.to_owned(),
+            DraftDocument {
+                build: id,
+                revision: lease.request.revision,
+                snapshot: lease.request.snapshot,
+                pages,
+                pdf,
+            },
+        );
+        app.notifications.notify_waiters();
+    }
+    Ok(())
+}
+
 fn render_final(
     app: &App,
     project: &str,
@@ -1367,14 +1519,20 @@ fn render_final(
     files: (&[u8], &[u8]),
     token: &Cancellation,
 ) -> ApiResult<Option<crate::runner::RenderedPage>> {
-    match app.runner.render_until(
-        snapshot,
-        files.0,
-        files.1,
-        lease.request.focus.as_ref(),
-        Instant::now() + Duration::from_secs(3),
-        token,
-    ) {
+    let render = if let Some(focus) = &lease.request.focus {
+        app.runner.render_until(
+            snapshot,
+            files.0,
+            files.1,
+            Some(focus),
+            Instant::now() + Duration::from_secs(3),
+            token,
+        )
+    } else {
+        raster_document_page(app, Sha256Digest::of(files.0), 1, || Ok(files.0), token)
+            .map_err(|error| BuildError::new(Stage::Pdf, ErrorCode::InvalidPdf, error.1))
+    };
+    match render {
         Ok(page) => {
             app.store.save_object(project, page.sha256, &page.png)?;
             Ok(Some(page))
@@ -1647,7 +1805,8 @@ fn publish_preview(
     seed: Option<Sha256Digest>,
 ) -> ApiResult<()> {
     app.store.save_object(project, page.sha256, &page.png)?;
-    app.store.page(project, id, lease, page, seed)
+    app.store.page(project, id, lease, page, seed, None)?;
+    Ok(())
 }
 
 fn seed_compatible(prior: &SnapshotManifest, current: &SnapshotManifest) -> bool {

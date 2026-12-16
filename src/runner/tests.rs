@@ -74,11 +74,28 @@ The second page is part of the complete document.
             Instant::now() + Duration::from_secs(8),
             &token,
         )
-        .unwrap();
+        .unwrap()
+        .png;
     assert!(
         draft == first,
         "first-page pixels differ from the complete XeLaTeX PDF"
     );
+    let mut resident = runner.raster_worker(pdf.bytes()).unwrap();
+    for (page, expected) in [(2, None), (1, Some(first))] {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let expected = expected.unwrap_or_else(|| {
+            runner
+                .raster_page_number(pdf.bytes(), page, deadline, &token)
+                .unwrap()
+                .png
+        });
+        let actual = resident.page(page, deadline, &token).unwrap();
+        assert_eq!(actual.physical_page, page);
+        assert!(
+            actual.png == expected,
+            "resident page {page} differs from a standalone render"
+        );
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::profile::{JobLimits, LIMITS};
 use crate::snapshot::{Snapshot, portable_relative};
 
+use super::supervise::Resident;
 use super::{Cancellation, Feedback, MIB, Runner, completed, storage_error};
 
 pub(super) const RENDER_SCRIPT: &str = include_str!("render.sh");
@@ -79,7 +80,77 @@ pub enum PreviewImage {
     },
 }
 
+pub(crate) struct RasterWorker {
+    worker: Resident,
+    expires: Instant,
+}
+
+impl RasterWorker {
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        page: usize,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<RenderedPage, BuildError> {
+        let started = Instant::now();
+        self.worker
+            .send(format!("{page}\n").as_bytes(), deadline, cancellation)?;
+        let mut length = [0; 12];
+        self.worker.read(&mut length, deadline, cancellation)?;
+        let length = std::str::from_utf8(&length)
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .filter(|&length| (1..=PNG_CAP).contains(&length))
+            .ok_or_else(|| miss("invalid page raster length"))?;
+        let mut payload = vec![0; length];
+        self.worker.read(&mut payload, deadline, cancellation)?;
+        let rendered = read_render(&payload, None, started, false)?;
+        if rendered.physical_page != page {
+            return Err(miss("renderer returned a different page"));
+        }
+        Ok(rendered)
+    }
+}
+
 impl Runner {
+    pub(crate) fn raster_worker(&self, pdf: &[u8]) -> Result<RasterWorker, BuildError> {
+        let input = self.job_dir("hlatex-page-input-")?;
+        let source = input.path().join("input");
+        let control = input.path().join("control");
+        for dir in [&source, &control] {
+            fs::create_dir(dir).map_err(storage_error)?;
+            fs::set_permissions(dir, Permissions::from_mode(0o755)).map_err(storage_error)?;
+        }
+        fs::write(source.join("main.pdf"), pdf).map_err(storage_error)?;
+        fs::write(control.join("render.sh"), RENDER_SCRIPT).map_err(storage_error)?;
+        fs::write(control.join("pages.sh"), include_bytes!("render_pages.sh"))
+            .map_err(storage_error)?;
+        let limits = JobLimits {
+            memory_bytes: 512 * MIB,
+            scratch_bytes: 64 * MIB,
+            ..LIMITS.preview
+        };
+        let spec = self.spec(
+            &source,
+            Some(&control),
+            &["/bin/sh", "/mnt/pages.sh"],
+            limits,
+        );
+        fs::write(
+            input.path().join("config.json"),
+            serde_json::to_vec(&spec).map_err(storage_error)?,
+        )
+        .map_err(storage_error)?;
+        Ok(RasterWorker {
+            expires: Instant::now() + Duration::from_secs(110),
+            worker: Resident::start(self.runtime.clone(), input, limits)?,
+        })
+    }
+
     pub(crate) fn preview(
         &self,
         snapshot: &Snapshot,
@@ -123,7 +194,8 @@ impl Runner {
         limits: JobLimits,
         cancellation: &Cancellation,
     ) -> Result<RenderedPage, BuildError> {
-        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms.max(4000));
+        // The title preview competes with full verification during cold opens.
+        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms.max(6_000));
         let unit = snapshot.preview_root(wrapper, self.profile())?;
         let mut page =
             self.preview_until(&unit, None, None, deadline, (limits, true), cancellation)?;
@@ -253,14 +325,14 @@ impl Runner {
         page: usize,
         deadline: Instant,
         cancellation: &Cancellation,
-    ) -> Result<Vec<u8>, BuildError> {
+    ) -> Result<RenderedPage, BuildError> {
         let started = Instant::now();
         let stdout = self.rasterize(pdf, None, &format!("page:{page}"), deadline, cancellation)?;
         let rendered = read_render(&stdout, None, started, false)?;
         if rendered.physical_page != page {
             return Err(miss("renderer returned a different page"));
         }
-        Ok(rendered.png)
+        Ok(rendered)
     }
 
     pub(crate) fn source_at(

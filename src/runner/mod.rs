@@ -34,6 +34,7 @@ pub(crate) use checkpoint::{
 };
 pub(crate) use feedback::Feedback;
 use image::{Runtime, private_dir_in};
+pub(crate) use preview::RasterWorker;
 pub use preview::{Anchor, PreviewImage, RenderedPage};
 pub use report::{Access, Artifact, Dependency, Origin, Page};
 use supervise::{Job, JobResult, Stop};
