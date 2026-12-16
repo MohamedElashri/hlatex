@@ -52,7 +52,7 @@ pub async fn search_pdf(
         if response.status() == StatusCode::NOT_FOUND {
             return Err(failure("The connected engine does not support PDF search"));
         }
-        let bytes = checked(response, 256 * 1024).await?;
+        let bytes = checked(response, 1024 * 1024).await?;
         serde_json::from_slice(&bytes).map_err(failure)
     })
     .await
@@ -213,6 +213,37 @@ pub async fn verified_page(
         return Err(failure("verified page returned an invalid PNG"));
     }
     Ok(png)
+}
+
+/// Read the artifact identity and diagnostics of the current verified PDF.
+pub async fn verified_details(
+    socket: &Path,
+    project: &str,
+    revision: i64,
+    snapshot: Sha256Digest,
+) -> Result<super::VerifiedDetails, BuildError> {
+    let path = format!("/v1/projects/verified?revision={revision}&snapshot={snapshot}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let response = exchange(socket, project, Method::GET, &path, Bytes::new()).await?;
+        let bytes = checked(response, 128 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(failure)
+    })
+    .await
+    .map_err(|_| timeout_error())?
+}
+
+/// Get the checked PDF bytes for a previously published verified artifact.
+pub async fn download_verified_pdf(
+    socket: &Path,
+    project: &str,
+    digest: Sha256Digest,
+) -> Result<Bytes, BuildError> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        read_pdf_artifact(socket, project, digest),
+    )
+    .await
+    .map_err(|_| timeout_error())?
 }
 
 /// Look up the source location under a point on the current verified page.
@@ -706,15 +737,10 @@ async fn fetch_artifact(
             .and_then(|value| Sha256Digest::parse(value).map_err(failure))
     };
     let artifact = digest_field("artifact")?;
-    let (digest, limit, magic): (_, _, &[u8]) = if pdf {
-        (artifact, 256 * 1024 * 1024, b"%PDF-")
-    } else {
-        (
-            digest_field("artifact_sha256")?,
-            64 * 1024 * 1024,
-            b"\x89PNG\r\n\x1a\n",
-        )
-    };
+    if pdf {
+        return read_pdf_artifact(socket, project, artifact).await;
+    }
+    let digest = digest_field("artifact_sha256")?;
     let response = exchange(
         socket,
         project,
@@ -723,11 +749,31 @@ async fn fetch_artifact(
         Bytes::new(),
     )
     .await?;
-    if !pdf && response.status() == axum::http::StatusCode::NOT_FOUND {
+    if response.status() == axum::http::StatusCode::NOT_FOUND {
         require_current_page(&head_identity(socket, project).await?, event)?;
     }
-    let bytes = checked(response, limit).await?;
-    if Sha256Digest::of(&bytes) != digest || !bytes.starts_with(magic) {
+    let bytes = checked(response, 64 * 1024 * 1024).await?;
+    if Sha256Digest::of(&bytes) != digest || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(failure("artifact failed integrity verification"));
+    }
+    Ok(bytes)
+}
+
+async fn read_pdf_artifact(
+    socket: &Path,
+    project: &str,
+    digest: Sha256Digest,
+) -> Result<Bytes, BuildError> {
+    let response = exchange(
+        socket,
+        project,
+        Method::GET,
+        &format!("/v1/artifacts/{digest}"),
+        Bytes::new(),
+    )
+    .await?;
+    let bytes = checked(response, 256 * 1024 * 1024).await?;
+    if Sha256Digest::of(&bytes) != digest || !bytes.starts_with(b"%PDF-") {
         return Err(failure("artifact failed integrity verification"));
     }
     Ok(bytes)

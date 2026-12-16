@@ -39,7 +39,7 @@ use crate::snapshot::{
     EntryContent, Snapshot, SnapshotManifest, portable_relative, snapshot_digest,
 };
 pub use hosted::{HostedDraft, HostedFrame, HostedImage, HostedPreviews};
-pub use search::{PdfMatch, PdfSearch};
+pub use search::{PdfMatch, PdfRect, PdfSearch};
 use store::{Intent, Request, Reuse, SnapshotUpdate, Store, VerifiedHead, project_scope};
 
 const PDF_BYTES: u64 = 256 * 1024 * 1024;
@@ -362,6 +362,7 @@ async fn run(
         .route("/v1/info", get(engine_info))
         .route("/v1/projects/head", get(head))
         .route("/v1/projects/page", get(verified_page))
+        .route("/v1/projects/verified", get(verified_details))
         .route(
             "/v1/projects/search",
             post(search::search).layer(DefaultBodyLimit::max(4096)),
@@ -617,6 +618,39 @@ struct VerifiedPageQuery {
     revision: i64,
     snapshot: String,
     page: usize,
+}
+
+#[derive(Deserialize)]
+struct VerifiedQuery {
+    revision: i64,
+    snapshot: Sha256Digest,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct VerifiedDetails {
+    pub pdf: Sha256Digest,
+    pub warnings: Vec<crate::build::BuildWarning>,
+}
+
+async fn verified_details(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<VerifiedQuery>,
+) -> ApiResult<Json<VerifiedDetails>> {
+    let project = project(&headers)?;
+    let head = app
+        .store
+        .verified_head(&project, query.snapshot)?
+        .filter(|head| head.revision == query.revision)
+        .ok_or_else(|| {
+            ApiError::conflict("the requested revision is no longer the verified head")
+        })?;
+    let warnings = app.store.verified_warnings(&project, head.revision)?;
+    require_verified_head(&app, &project, query.snapshot, &head)?;
+    Ok(Json(VerifiedDetails {
+        pdf: head.pdf,
+        warnings,
+    }))
 }
 
 async fn verified_page(

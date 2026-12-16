@@ -29,6 +29,16 @@ pub struct PdfMatch {
     pub x: f64,
     pub y: f64,
     pub excerpt: String,
+    #[serde(default)]
+    pub rectangles: Vec<PdfRect>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PdfRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,8 +58,7 @@ struct Page {
 struct Word {
     offset: usize,
     text: String,
-    x: f64,
-    y: f64,
+    bounds: PdfRect,
 }
 
 type Cached = (String, Sha256Digest, Arc<Vec<Page>>);
@@ -183,8 +192,12 @@ fn parse(xml: &[u8]) -> Option<Vec<Page>> {
             page.words.push(Word {
                 offset: page.text.len(),
                 text: text.chars().take(120).collect(),
-                x: (x0 + x1) * (2.0 / 3.0),
-                y: (y0 + y1) * (2.0 / 3.0),
+                bounds: PdfRect {
+                    x: x0 * (4.0 / 3.0),
+                    y: y0 * (4.0 / 3.0),
+                    width: (x1 - x0) * (4.0 / 3.0),
+                    height: (y1 - y0) * (4.0 / 3.0),
+                },
             });
             page.text.push_str(&fold(&text));
         }
@@ -218,9 +231,10 @@ fn find(pages: &[Page], query: &str) -> PdfSearch {
                 .join(" ");
             matches.push(PdfMatch {
                 page: number + 1,
-                x: word.x,
-                y: word.y,
+                x: word.bounds.x + word.bounds.width / 2.0,
+                y: word.bounds.y + word.bounds.height / 2.0,
                 excerpt: excerpt.chars().take(240).collect(),
+                rectangles: match_rectangles(&page.words[index..end]),
             });
         }
     }
@@ -228,6 +242,27 @@ fn find(pages: &[Page], query: &str) -> PdfSearch {
         matches,
         more: false,
     }
+}
+
+fn match_rectangles(words: &[Word]) -> Vec<PdfRect> {
+    let mut rectangles: Vec<PdfRect> = Vec::new();
+    for next in words.iter().map(|word| word.bounds) {
+        if let Some(line) = rectangles.last_mut()
+            && (line.y - next.y).abs() <= 2.0
+            && next.x <= line.x + line.width + 18.0
+            && line.x <= next.x + next.width + 18.0
+        {
+            let right = (line.x + line.width).max(next.x + next.width);
+            let bottom = (line.y + line.height).max(next.y + next.height);
+            line.x = line.x.min(next.x);
+            line.y = line.y.min(next.y);
+            line.width = right - line.x;
+            line.height = bottom - line.y;
+        } else if rectangles.len() < 64 {
+            rectangles.push(next);
+        }
+    }
+    rectangles
 }
 
 #[cfg(test)]
@@ -246,5 +281,6 @@ mod tests {
         };
         assert_eq!((hit.page, hit.x, hit.y), (2, 20.0, 8.0));
         assert_eq!(hit.excerpt, "Straße field");
+        assert_eq!(hit.rectangles.len(), 1);
     }
 }

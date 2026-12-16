@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::export;
-use crate::model::{BuildError, ErrorCode, IdentityHash, Sha256Digest, Stage};
+use crate::model::{BuildError, ErrorCode, IdentityHash, Location, Sha256Digest, Stage};
 use crate::profile::LIMITS;
 use crate::runner::{Artifact, Cancellation, Dependency, Feedback, Helper, Page, Runner};
 use crate::snapshot::Snapshot;
@@ -31,6 +31,14 @@ pub struct VerifiedManifest {
     pub passes: Vec<PassTrace>,
     pub dependencies: Vec<Dependency>,
     pub feedback: Vec<FeedbackRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<BuildWarning>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BuildWarning {
+    pub message: String,
+    pub location: Option<Location>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -203,9 +211,12 @@ pub(crate) fn converge(
         });
         if digest == previous && !ran {
             if let Some(line) = diagnostics.unresolved {
-                return Err(failure(ErrorCode::UndefinedReference, pass, line));
+                let mut error = failure(ErrorCode::UndefinedReference, pass, line);
+                error.location = message_location(snapshot, line);
+                return Err(error);
             }
             if !diagnostics.rerun {
+                let warnings = warnings(snapshot, log.bytes());
                 let mut artifacts = turn.artifacts.into_iter();
                 let pdf = artifacts.next().expect("TeX pass contains a PDF");
                 let synctex = artifacts.nth(2).expect("TeX pass contains a source map");
@@ -225,6 +236,7 @@ pub(crate) fn converge(
                     pages,
                     passes: trace,
                     dependencies,
+                    warnings,
                     feedback: next
                         .files()
                         .map(|(path, contents)| FeedbackRecord {
@@ -257,6 +269,60 @@ pub(crate) fn converge(
         MAX_PASSES,
         "TeX did not converge within six passes",
     ))
+}
+
+fn message_location(snapshot: &Snapshot, message: &str) -> Option<Location> {
+    let number: u32 = message
+        .split_once("on input line ")?
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    let token = message.split_once(['`', '\''])?.1.split_once('\'')?.0;
+    if token.is_empty() || number == 0 {
+        return None;
+    }
+    let mut matching = snapshot
+        .manifest()
+        .entries
+        .iter()
+        .filter(|file| matches!(file.path.rsplit_once('.'), Some((_, "tex" | "sty" | "cls"))))
+        .filter(|file| {
+            snapshot
+                .file(&file.path)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|text| text.lines().nth(number as usize - 1))
+                .is_some_and(|line| line.contains(token))
+        });
+    let found = matching.next()?;
+    matching.next().is_none().then(|| Location {
+        path: found.path.clone(),
+        line: Some(number),
+        column: None,
+    })
+}
+
+fn warnings(snapshot: &Snapshot, bytes: &[u8]) -> Vec<BuildWarning> {
+    let log = String::from_utf8_lossy(bytes);
+    let mut distinct = HashSet::new();
+    log.lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("LaTeX Warning:")
+                || line.starts_with("LaTeX Font Warning:")
+                || line.starts_with("Package ") && line.contains(" Warning:")
+                || line.starts_with("Overfull ")
+                || line.starts_with("Underfull ")
+        })
+        .map(|line| line.chars().take(240).collect::<String>())
+        .filter(|line| distinct.insert(line.clone()))
+        .take(64)
+        .map(|message| BuildWarning {
+            location: message_location(snapshot, &message),
+            message,
+        })
+        .collect()
 }
 
 struct Diagnostics<'a> {

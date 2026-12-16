@@ -784,6 +784,23 @@ impl Store {
             .transpose()
     }
 
+    pub(super) fn verified_warnings(
+        &self,
+        project: &str,
+        revision: i64,
+    ) -> ApiResult<Vec<crate::build::BuildWarning>> {
+        let warnings: Option<String> = self.lock()?.query_row(
+            "SELECT json_extract(a.manifest,'$.warnings') FROM heads h
+             JOIN verified_attempts a ON a.project=h.project AND a.build=h.verified AND a.revision=h.revision
+             WHERE h.project=? AND h.revision=?",
+            params![project, revision], |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten();
+        Ok(warnings
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     pub(super) fn focus_source(
         &self,
         project: &str,
@@ -1390,6 +1407,7 @@ mod tests {
             passes: vec![],
             dependencies: vec![],
             feedback: vec![],
+            warnings: vec![],
         };
         for index in 0..10_000 {
             let id = store
