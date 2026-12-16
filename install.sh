@@ -124,7 +124,9 @@ if [ -f "$work/hlatex/RUNTIME" ]; then
     case "$gvisor_sha" in
         *[!0-9a-f]*) fail "Invalid gVisor checksum in the hlatex archive." ;;
     esac
-    [ "${#gvisor_sha}" = 128 ] && [ -z "$extra" ] || fail "Invalid runtime metadata."
+    if [ "${#gvisor_sha}" != 128 ] || [ -n "$extra" ]; then
+        fail "Invalid runtime metadata."
+    fi
 fi
 runtime=$store/runtimes/$runtime_tag
 
