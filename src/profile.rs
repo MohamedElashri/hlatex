@@ -114,6 +114,13 @@ struct Lock {
 #[derive(Clone, Debug, Deserialize)]
 struct Images {
     runtime: Image,
+    accelerated: Option<Archive>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Archive {
+    archive_sha256: Sha256Digest,
+    archive_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -190,6 +197,15 @@ impl Profile {
         hash.field(lock.fontconfig_paths_sha256.bytes());
         hash.field(lock.images.runtime.archive_sha256.bytes());
         hash.field(&lock.images.runtime.archive_bytes.to_be_bytes());
+        if let Some(archive) = &lock.images.accelerated {
+            if archive.archive_bytes == 0
+                || archive.archive_bytes == lock.images.runtime.archive_bytes
+            {
+                return Err(invalid("invalid accelerated runtime archive size".into()));
+            }
+            hash.field(archive.archive_sha256.bytes());
+            hash.field(&archive.archive_bytes.to_be_bytes());
+        }
         for &path in &files {
             let digest = lock
                 .runtime_files
@@ -233,9 +249,17 @@ impl Profile {
         &self.lock.images.runtime.manifest
     }
 
-    pub(crate) fn runtime_archive(&self) -> (Sha256Digest, u64) {
+    pub(crate) fn runtime_archive(&self, bytes: u64) -> Option<Sha256Digest> {
         let runtime = &self.lock.images.runtime;
-        (runtime.archive_sha256, runtime.archive_bytes)
+        if bytes == runtime.archive_bytes {
+            return Some(runtime.archive_sha256);
+        }
+        self.lock
+            .images
+            .accelerated
+            .as_ref()
+            .filter(|archive| archive.archive_bytes == bytes)
+            .map(|archive| archive.archive_sha256)
     }
 
     pub fn platform(&self) -> &str {

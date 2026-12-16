@@ -12,6 +12,12 @@ if [ "${anchor#edit:}" != "$anchor" ]; then
     exec /usr/bin/synctex edit -o "${anchor#edit:}:$pdf"
 fi
 render_tmp=$(/usr/bin/mktemp -d /tmp/hlatex-raster.XXXXXXXX)
+if [ -z "$anchor" ] && [ "$format" = rgb ] &&
+   [ -x /usr/libexec/hlatex/first-raster ] &&
+   /usr/libexec/hlatex/first-raster "$pdf" >"$render_tmp/first"
+then
+    exec /usr/bin/cat "$render_tmp/first"
+fi
 page=1
 if [ "${anchor#page:}" != "$anchor" ]; then
     page=${anchor#page:}

@@ -269,8 +269,11 @@ fn authenticate_root(
         )?,
         "authenticate the installed runtime",
     )?;
-    let (digest, expected_bytes) = profile.runtime_archive();
-    if result.stdout.digest() != Some((*digest.bytes(), expected_bytes)) {
+    if result.stdout.digest().is_none_or(|(digest, bytes)| {
+        profile
+            .runtime_archive(bytes)
+            .is_none_or(|expected| *expected.bytes() != digest)
+    }) {
         return Err(pin_error(root));
     }
     Ok(())
@@ -283,7 +286,10 @@ fn extract(
     cancellation: &Cancellation,
 ) -> Result<PathBuf, BuildError> {
     let archive_copy = work.join("runtime.tar");
-    let (digest, bytes) = profile.runtime_archive();
+    let bytes = fs::metadata(archive).map_err(storage_error)?.len();
+    let digest = profile
+        .runtime_archive(bytes)
+        .ok_or_else(|| pin_error(archive))?;
     copy_pinned(
         archive,
         &archive_copy,

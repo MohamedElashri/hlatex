@@ -3,6 +3,7 @@
   "recipe_sha256": "sha256:eefc8496d09dc832c91e28c3bc6a2452bbce1d83843130a15fb1a46ca37ea1fa",
   "debian_base_manifest": "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d",
   "debian_snapshot_cutoff": "20261212T000000Z",
+  "runtime_release": "runtime-20261216",
   "images": {
     "runtime": {
       "manifest": "sha256:ff9cabdb2465afdfc87d13a239e392e29343eaa601b7a0631bdcc235b47aa0c0",
@@ -13,6 +14,10 @@
     "reference": {
       "manifest": "sha256:46935fffd728a3b8ef2852c530e44f2aea1393dc6fd2b7d2ed509ec5033aef3a",
       "packages_sha256": "sha256:9001c07bb011f6cc21eff67d4074964427d529a9fee869ea5ee932645f05abd5"
+    },
+    "accelerated": {
+      "archive_sha256": "3a3aa9d793314cdae0166c128e6d99d529627bbcefa4f25940c76fb3e75e5dc9",
+      "archive_bytes": 1161840640
     }
   },
   "gvisor": {

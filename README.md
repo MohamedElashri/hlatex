@@ -16,7 +16,7 @@ export PATH="$HOME/.local/bin:$PATH"
 hlatex doctor
 ```
 
-The rootless installer downloads the [latest release][releases] and sets up a [pinned runtime][runtime] with XeLaTeX, Biber, and gVisor.
+The rootless installer downloads the [latest release][releases] and sets up a [pinned runtime][runtime] with XeLaTeX, Biber, and gVisor. The runtime includes [the native preview helpers and their sources](packaging/preview/README.md).
 
 <details>
 <summary>Linux requirements</summary>
@@ -89,5 +89,5 @@ Run `target/release/hlatex build --help` to see how to supply the pinned runtime
 
 [releases]: https://github.com/MohamedElashri/hlatex/releases/latest
 [ci]: https://github.com/MohamedElashri/hlatex/actions/workflows/ci.yml
-[runtime]: https://github.com/MohamedElashri/hlatex/releases/tag/runtime-20261212
+[runtime]: https://github.com/MohamedElashri/hlatex/releases/tag/runtime-20261216
 [scrip]: https://github.com/MohamedElashri/scrip

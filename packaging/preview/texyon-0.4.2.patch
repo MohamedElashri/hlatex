@@ -1,0 +1,811 @@
+diff --git a/crates/engine_xetex/src/preview/session.rs b/crates/engine_xetex/src/preview/session.rs
+index fa97de1..0c93578 100644
+--- a/crates/engine_xetex/src/preview/session.rs
++++ b/crates/engine_xetex/src/preview/session.rs
+@@ -3,6 +3,7 @@
+ use std::collections::BTreeSet;
+ use std::marker::PhantomData;
+ use std::panic::AssertUnwindSafe;
++use std::path::Path;
+ use std::rc::Rc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant, SystemTime};
+@@ -253,6 +254,8 @@ pub struct EnginePreviewConfig {
+     /// Engine time one tail continuation may spend before stopping at a page
+     /// boundary, for hosts that cannot interrupt a running call.
+     pub tail_chunk: Option<Duration>,
++    /// Keep initial replay checkpoints near this source path and one-based line.
++    pub initial_focus: Option<(String, usize)>,
+ }
+ 
+ impl EnginePreviewConfig {
+@@ -269,6 +272,7 @@ impl EnginePreviewConfig {
+             min_recent_rungs: 8,
+             cancellation: EngineCancellation::new(),
+             tail_chunk: None,
++            initial_focus: None,
+         }
+     }
+ }
+@@ -384,7 +388,14 @@ impl IncrementalXeTeXSession {
+             bail!("another resident XeTeX session is already open");
+         }
+         self.owns_global_lease = true;
+-        // A whole document with no edit in it yet: no clock is likelier than another.
++        let pending_fences = self
++            .config
++            .initial_focus
++            .as_ref()
++            .and_then(|(name, line)| initial_fence_cluster(&sources, name, *line))
++            .into_iter()
++            .collect();
++        // Spread untargeted checkpoints evenly throughout the initial document.
+         let budget = LadderBudget {
+             spread_evenly: true,
+             ..self.budget()
+@@ -430,7 +441,7 @@ impl IncrementalXeTeXSession {
+                     fences: FencePlan {
+                         strings_base: base,
+                         budget,
+-                        pending_fences: Vec::new(),
++                        pending_fences,
+                         horizon_last: None,
+                         horizon_deadline: None,
+                     },
+@@ -929,6 +940,22 @@ fn run_document(
+     }
+ }
+ 
++fn initial_fence_cluster(
++    sources: &SourceSnapshot,
++    name: &str,
++    line: usize,
++) -> Option<(SourcePath, Vec<usize>)> {
++    let path = sources.source_path(Path::new(name))?;
++    let bytes = sources.bytes(path.as_str())?;
++    let before_line = bytes
++        .iter()
++        .enumerate()
++        .filter_map(|(index, &byte)| (byte == b'\n').then_some(index + 1))
++        .nth(line.checked_sub(2)?)?;
++    let offsets = edit_fence_offsets(before_line);
++    (!offsets.is_empty()).then_some((path, offsets))
++}
++
+ fn edit_fence_clusters(
+     snapshot: &SourceSnapshot,
+     previous: &SourceSnapshot,
+diff --git a/crates/live_preview/src/dispatch.rs b/crates/live_preview/src/dispatch.rs
+index 7f096af..30d59b3 100644
+--- a/crates/live_preview/src/dispatch.rs
++++ b/crates/live_preview/src/dispatch.rs
+@@ -35,7 +35,8 @@ where
+             texts,
+             viewport,
+             scale,
+-        } => match session.compile(files, edits, texts, viewport, scale) {
++            raster_focus,
++        } => match session.compile(files, edits, texts, viewport, scale, raster_focus) {
+             Ok(output) => Response::Compiled(Box::new(report(session.host(), output))),
+             Err(error) => Response::error(error),
+         },
+diff --git a/crates/live_preview/src/native.rs b/crates/live_preview/src/native.rs
+index 7d97664..e1aaa3f 100644
+--- a/crates/live_preview/src/native.rs
++++ b/crates/live_preview/src/native.rs
+@@ -16,7 +16,7 @@ use texyon_engine_xetex::EngineCancellation;
+ use texyon_errors::{Result, anyhow::anyhow};
+ use texyon_preview_protocol::{
+     frame::{self, FrameError},
+-    session::{HostRequest, InlineBytes, Request, Response, SessionRequest},
++    session::{HostRequest, InlineBytes, Request, Response, SessionRequest, SourceSpot},
+ };
+ use texyon_preview_render::{Backend, ResourceProvider};
+ 
+@@ -44,6 +44,10 @@ pub struct OpenRequest {
+     pub patches: bool,
+     /// Wall-clock seconds since the epoch for `\today`, or `None` for 1970.
+     pub build_date: Option<u64>,
++    /// Source location near which the first run can retain checkpoints.
++    pub initial_focus: Option<SourceSpot>,
++    /// Render only the requested viewport.
++    pub exact_viewport: bool,
+ }
+ 
+ /// Sources the session does not hold, read from the project directory.
+@@ -171,6 +175,8 @@ where
+                 raster,
+                 patches,
+                 build_date,
++                initial_focus,
++                exact_viewport,
+             })) => match (&session, root) {
+                 (Some(_), _) => (Response::error("a session is already open"), false),
+                 (None, None) => (Response::error("a native session needs a root"), false),
+@@ -181,6 +187,8 @@ where
+                     raster,
+                     patches,
+                     build_date,
++                    initial_focus,
++                    exact_viewport,
+                 }) {
+                     Ok(opened) => {
+                         *cancellation.lock().unwrap_or_else(PoisonError::into_inner) =
+diff --git a/crates/live_preview/src/session.rs b/crates/live_preview/src/session.rs
+index 95e181e..5e0ce71 100644
+--- a/crates/live_preview/src/session.rs
++++ b/crates/live_preview/src/session.rs
+@@ -25,7 +25,7 @@ use texyon_errors::{
+ use texyon_io_base::MemoryIo;
+ use texyon_preview_protocol::{
+     OperationMetrics, ProtocolLimits, RequestSeq, SourceFile, SourceLocation,
+-    session::{ListPatch, Outcome, PixelRect, SourceEdit},
++    session::{ListPatch, Outcome, PixelRect, SourceEdit, SourceSpot},
+ };
+ use texyon_preview_render::{Backend, Destination, Link, PageVisual, ResourceProvider};
+ 
+@@ -87,6 +87,8 @@ pub struct SessionConfig {
+     pub raster: bool,
+     /// Let a compile send only the part of a page that changed, see [`RasterPage::region`].
+     pub patches: bool,
++    /// Draw pixels only for the requested pages.
++    pub exact_viewport: bool,
+     /// Source size limits.
+     pub limits: ProtocolLimits,
+ }
+@@ -130,11 +132,11 @@ pub struct RasterPage {
+ }
+ 
+ /// Which pages the host shows, and at how many pixels per bp.
+-#[derive(Clone, Copy)]
+ struct RasterView {
+     first: usize,
+     last: usize,
+     scale: f32,
++    focus: Option<SourceSpot>,
+ }
+ 
+ /// What one compile produced, as a patch: `pages` and `rasters` hold only
+@@ -190,6 +192,7 @@ pub struct PreviewSession<P, B, H> {
+     pdf_name: String,
+     limits: ProtocolLimits,
+     raster: bool,
++    raster_overscan: usize,
+     /// What the client was last sent of each page, in a session that sends patches.
+     drawn: Option<DrawnPages>,
+     /// Where the last compile asked for pixels, kept for its tail.
+@@ -213,6 +216,7 @@ impl<P: ResourceProvider + 'static, B: Backend + 'static, H: SessionHost> Previe
+             primary,
+             raster,
+             patches,
++            exact_viewport,
+             limits,
+         } = config;
+         let cancellation = EngineCancellation::new();
+@@ -247,6 +251,7 @@ impl<P: ResourceProvider + 'static, B: Backend + 'static, H: SessionHost> Previe
+             pdf_name,
+             limits,
+             raster,
++            raster_overscan: if exact_viewport { 0 } else { RASTER_OVERSCAN },
+             drawn: patches.then(DrawnPages::default),
+             view: None,
+             transcript: SentTranscript::default(),
+@@ -282,6 +287,7 @@ impl<P: ResourceProvider + 'static, B: Backend + 'static, H: SessionHost> Previe
+         texts: BTreeMap<String, String>,
+         viewport: Option<(usize, usize)>,
+         scale: Option<f32>,
++        raster_focus: Option<SourceSpot>,
+     ) -> Result<CompileOutput> {
+         if !files.contains_key(&self.primary_name) {
+             bail!(
+@@ -300,7 +306,12 @@ impl<P: ResourceProvider + 'static, B: Backend + 'static, H: SessionHost> Previe
+             .compile(snapshot, self.request_seq, viewport, &self.cancellation);
+         self.view = viewport
+             .zip(scale)
+-            .map(|((first, last), scale)| RasterView { first, last, scale });
++            .map(|((first, last), scale)| RasterView {
++                first,
++                last,
++                scale,
++                focus: raster_focus,
++            });
+         self.collect(normalize(run))
+     }
+ 
+@@ -366,18 +377,28 @@ impl<P: ResourceProvider + 'static, B: Backend + 'static, H: SessionHost> Previe
+ 
+     /// The changed pages the host is showing, drawn at its scale.
+     fn rasterize_changed(&mut self, changed: &[usize]) -> Result<(Vec<RasterPage>, f64)> {
+-        let Some(view) = self.view.filter(|_| self.raster) else {
++        let Some(view) = self.view.as_ref().filter(|_| self.raster) else {
+             return Ok((Vec::new(), 0.0));
+         };
+-        let first = view.first.saturating_sub(RASTER_OVERSCAN);
+-        let last = view.last.saturating_add(RASTER_OVERSCAN);
+-        let pages: Vec<usize> = changed
+-            .iter()
+-            .copied()
+-            .filter(|index| (first..=last).contains(index))
+-            .collect();
++        let scale = view.scale;
++        let first = view.first.saturating_sub(self.raster_overscan);
++        let last = view.last.saturating_add(self.raster_overscan);
++        let pages: Vec<usize> = if let Some(focus) = &view.focus {
++            self.forward_search(&focus.path, focus.line)
++                .result
++                .map(|rect| rect.page_index)
++                .filter(|page| changed.contains(page))
++                .into_iter()
++                .collect()
++        } else {
++            changed
++                .iter()
++                .copied()
++                .filter(|index| (first..=last).contains(index))
++                .collect()
++        };
+         let started = Instant::now();
+-        let rasters = self.rasterize_patched(&pages, view.scale)?;
++        let rasters = self.rasterize_patched(&pages, scale)?;
+         Ok((rasters, started.elapsed().as_secs_f64() * 1000.0))
+     }
+ 
+diff --git a/crates/preview_protocol/src/frame.rs b/crates/preview_protocol/src/frame.rs
+index 932663b..6ca9297 100644
+--- a/crates/preview_protocol/src/frame.rs
++++ b/crates/preview_protocol/src/frame.rs
+@@ -126,6 +126,11 @@ mod tests {
+             raster: true,
+             patches: true,
+             build_date: Some(1_700_000_000),
++            initial_focus: Some(crate::session::SourceSpot {
++                path: "body.tex".into(),
++                line: 12,
++            }),
++            exact_viewport: true,
+         });
+         let mut wire = Vec::new();
+         write_message(&mut wire, &open).unwrap();
+diff --git a/crates/preview_protocol/src/session.rs b/crates/preview_protocol/src/session.rs
+index f69cb51..e303717 100644
+--- a/crates/preview_protocol/src/session.rs
++++ b/crates/preview_protocol/src/session.rs
+@@ -276,6 +276,12 @@ pub enum HostRequest<B> {
+         /// session last drew it at the same scale.
+         #[serde(default)]
+         patches: bool,
++        /// Source location near which the first run can retain checkpoints.
++        #[serde(default)]
++        initial_focus: Option<SourceSpot>,
++        /// Render only the requested viewport. Other pages can be rasterized on demand.
++        #[serde(default)]
++        exact_viewport: bool,
+     },
+ 
+     /// Install a support file the host already holds.
+@@ -317,6 +323,9 @@ pub enum SessionRequest {
+         /// Pixels per bp for the changed pages around `viewport`, in a raster session.
+         #[serde(default)]
+         scale: Option<f32>,
++        /// Rasterize the page mapped to this source line after the foreground pass.
++        #[serde(default)]
++        raster_focus: Option<SourceSpot>,
+     },
+ 
+     /// Typeset what a viewport-bounded compile left.
+diff --git a/crates/preview_render/src/backend.rs b/crates/preview_render/src/backend.rs
+index a54907b..d5b8075 100644
+--- a/crates/preview_render/src/backend.rs
++++ b/crates/preview_render/src/backend.rs
+@@ -238,6 +238,19 @@ pub trait Backend {
+     /// Draw one zero-based page from an embedded PDF.
+     fn draw_pdf(&mut self, bytes: &[u8], page: u32, transform: Matrix) -> Result<(), RenderError>;
+ 
++    /// Whether this open raster can preserve an unchanged drawing prefix.
++    fn supports_raster_prefix(&self) -> bool {
++        false
++    }
++
++    /// Restore the pixels from a matching unclipped prefix.
++    fn restore_raster_prefix(&mut self, _digest: [u8; 32]) -> bool {
++        false
++    }
++
++    /// Keep a bounded copy of the raster before drawing the rest of the page.
++    fn remember_raster_prefix(&mut self, _digest: [u8; 32]) {}
++
+     /// Finish the page: SVG markup, or the raster layout of [`Backend::set_raster`].
+     fn finish_page(&mut self) -> Result<Vec<u8>, RenderError>;
+ 
+diff --git a/crates/preview_render/src/backend_mupdf.rs b/crates/preview_render/src/backend_mupdf.rs
+index 5d47e59..1897460 100644
+--- a/crates/preview_render/src/backend_mupdf.rs
++++ b/crates/preview_render/src/backend_mupdf.rs
+@@ -5,7 +5,7 @@
+ 
+ mod ffi;
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::ffi::CString;
+ 
+ use crate::{
+@@ -35,6 +35,13 @@ pub struct MupdfBackend {
+     fonts: BTreeMap<(ResourceIdentity, u32), FontId>,
+     classic_fonts: BTreeMap<(ResourceIdentity, ResourceIdentity), FontId>,
+     classic_encodings: BTreeMap<FontId, Vec<u16>>,
++    raster_prefixes: VecDeque<RasterPrefix>,
++}
++
++struct RasterPrefix {
++    digest: [u8; 32],
++    scale: u32,
++    bytes: Vec<u8>,
+ }
+ 
+ /// Owned RGB/RGBA raster produced by the fidelity oracle (test-only).
+@@ -65,6 +72,7 @@ impl MupdfBackend {
+             fonts: BTreeMap::new(),
+             classic_fonts: BTreeMap::new(),
+             classic_encodings: BTreeMap::new(),
++            raster_prefixes: VecDeque::new(),
+         })
+     }
+ 
+@@ -265,6 +273,47 @@ impl Backend for MupdfBackend {
+             .map_err(failed("MuPDF embedded PDF drawing failed"))
+     }
+ 
++    fn supports_raster_prefix(&self) -> bool {
++        self.raster_scale.is_some() && self.shim.raster_prefix_size().is_some()
++    }
++
++    fn restore_raster_prefix(&mut self, digest: [u8; 32]) -> bool {
++        let Some(scale) = self.raster_scale else {
++            return false;
++        };
++        let Some(index) = self
++            .raster_prefixes
++            .iter()
++            .position(|prefix| prefix.digest == digest && prefix.scale == scale.to_bits())
++        else {
++            return false;
++        };
++        let prefix = self
++            .raster_prefixes
++            .remove(index)
++            .expect("located cached raster");
++        let restored = self.shim.restore_raster_prefix(&prefix.bytes);
++        if restored {
++            self.raster_prefixes.push_back(prefix);
++        }
++        restored
++    }
++
++    fn remember_raster_prefix(&mut self, digest: [u8; 32]) {
++        if let Some(scale) = self.raster_scale
++            && let Some(bytes) = self.shim.copy_raster_prefix()
++        {
++            if self.raster_prefixes.len() == 4 {
++                self.raster_prefixes.pop_front();
++            }
++            self.raster_prefixes.push_back(RasterPrefix {
++                digest,
++                scale: scale.to_bits(),
++                bytes,
++            });
++        }
++    }
++
+     /// Raster pages come back as width and height (little-endian `u32`), then RGBA rows.
+     fn finish_page(&mut self) -> Result<Vec<u8>, RenderError> {
+         self.shim
+diff --git a/crates/preview_render/src/backend_mupdf/ffi.rs b/crates/preview_render/src/backend_mupdf/ffi.rs
+index ec26ef9..2807061 100644
+--- a/crates/preview_render/src/backend_mupdf/ffi.rs
++++ b/crates/preview_render/src/backend_mupdf/ffi.rs
+@@ -264,6 +264,41 @@ impl Shim {
+         check(ok)
+     }
+ 
++    pub(super) fn raster_prefix_size(&self) -> Option<usize> {
++        let (_, length) = self.raster.as_ref()?;
++        (*length <= 4 * 1024 * 1024).then_some(*length)
++    }
++
++    pub(super) fn copy_raster_prefix(&self) -> Option<Vec<u8>> {
++        let length = self.raster_prefix_size()?;
++        let (page, _) = self.raster.as_ref()?;
++        // MuPDF initialized the full buffer when opening this raster. The draw
++        // device is idle between calls and retains the allocation's address.
++        Some(unsafe { std::slice::from_raw_parts(page.as_ptr(), length) }.to_vec())
++    }
++
++    pub(super) fn restore_raster_prefix(&mut self, saved: &[u8]) -> bool {
++        if self.raster_prefix_size() != Some(saved.len()) {
++            return false;
++        }
++        let Some((page, _)) = self.raster.as_mut() else {
++            return false;
++        };
++        if page[..] != saved[..8] {
++            return false;
++        }
++        // SAFETY: the length was checked against the live raster's allocation
++        // and the independent saved bytes cannot overlap the destination.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                saved.as_ptr().add(8),
++                page.as_mut_ptr().add(8),
++                saved.len() - 8,
++            );
++        }
++        true
++    }
++
+     pub(super) fn finish_page(&mut self) -> ShimResult<Vec<u8>> {
+         let raw = self.page()?;
+         self.page_open = false;
+diff --git a/crates/preview_render/src/backend_mupdf/shim.c b/crates/preview_render/src/backend_mupdf/shim.c
+index f386976..6ff7b26 100644
+--- a/crates/preview_render/src/backend_mupdf/shim.c
++++ b/crates/preview_render/src/backend_mupdf/shim.c
+@@ -4,6 +4,17 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#define PR_PDF_CACHE_SIZE 8
++#define PR_PDF_MAX_BYTES (2 * 1024 * 1024)
++
++struct pr_pdf_cache_entry {
++    fz_display_list *list;
++    unsigned char *data;
++    size_t length;
++    int page;
++    fz_matrix transform;
++};
++
+ struct pr_backend {
+     fz_context *ctx;
+     fz_buffer *buffer;
+@@ -13,6 +24,8 @@ struct pr_backend {
+     fz_font **fonts;
+     int font_count;
+     int font_capacity;
++    struct pr_pdf_cache_entry pdfs[PR_PDF_CACHE_SIZE];
++    unsigned int next_pdf;
+ };
+ 
+ struct pr_stroke_style {
+@@ -114,6 +127,10 @@ void pr_backend_drop(struct pr_backend *backend)
+     for (int i = 0; i < backend->font_count; ++i)
+         fz_drop_font(backend->ctx, backend->fonts[i]);
+     free(backend->fonts);
++    for (int i = 0; i < PR_PDF_CACHE_SIZE; ++i) {
++        fz_drop_display_list(backend->ctx, backend->pdfs[i].list);
++        free(backend->pdfs[i].data);
++    }
+     fz_drop_context(backend->ctx);
+     free(backend);
+ }
+@@ -399,23 +416,67 @@ int pr_backend_image(struct pr_backend *backend, const unsigned char *data,
+ int pr_backend_pdf(struct pr_backend *backend, const unsigned char *data,
+                    size_t length, int page_number, fz_matrix base)
+ {
++    int cacheable = backend->pixmap && length <= PR_PDF_MAX_BYTES;
++    if (cacheable) {
++        for (int i = 0; i < PR_PDF_CACHE_SIZE; ++i) {
++            const struct pr_pdf_cache_entry *entry = &backend->pdfs[i];
++            if (!entry->list || entry->length != length || entry->page != page_number ||
++                memcmp(&entry->transform, &base, sizeof(base)) != 0 ||
++                memcmp(entry->data, data, length) != 0)
++                continue;
++            int cached_ok = 1;
++            fz_try(backend->ctx) {
++                fz_run_display_list(backend->ctx, entry->list, backend->device,
++                    fz_identity, fz_infinite_rect, NULL);
++            }
++            fz_catch(backend->ctx) {
++                cached_ok = 0;
++            }
++            return cached_ok;
++        }
++    }
+     fz_stream *stream = NULL;
+     fz_document *document = NULL;
+     fz_page *page = NULL;
++    fz_display_list *list = NULL;
++    fz_device *record = NULL;
+     int ok = 0;
+     fz_var(stream);
+     fz_var(document);
+     fz_var(page);
++    fz_var(list);
++    fz_var(record);
+     fz_try(backend->ctx) {
+         stream = fz_open_memory(backend->ctx, data, length);
+         document = fz_open_document_with_stream(backend->ctx, "application/pdf", stream);
+         page = fz_load_page(backend->ctx, document, page_number);
+         fz_rect box = fz_bound_page(backend->ctx, page);
+         fz_matrix transform = fz_pre_translate(base, 0, box.y0 - box.y1);
+-        fz_run_page(backend->ctx, page, backend->device, transform, NULL);
++        if (cacheable) {
++            list = fz_new_display_list(backend->ctx, fz_transform_rect(box, transform));
++            record = fz_new_list_device(backend->ctx, list);
++            fz_run_page(backend->ctx, page, record, transform, NULL);
++            fz_close_device(backend->ctx, record);
++            fz_run_display_list(backend->ctx, list, backend->device,
++                fz_identity, fz_infinite_rect, NULL);
++            unsigned char *copy = malloc(length);
++            if (copy) {
++                memcpy(copy, data, length);
++                struct pr_pdf_cache_entry *entry = &backend->pdfs[backend->next_pdf];
++                backend->next_pdf = (backend->next_pdf + 1) % PR_PDF_CACHE_SIZE;
++                fz_drop_display_list(backend->ctx, entry->list);
++                free(entry->data);
++                *entry = (struct pr_pdf_cache_entry){list, copy, length, page_number, base};
++                list = NULL;
++            }
++        } else {
++            fz_run_page(backend->ctx, page, backend->device, transform, NULL);
++        }
+         ok = 1;
+     }
+     fz_always(backend->ctx) {
++        fz_drop_device(backend->ctx, record);
++        fz_drop_display_list(backend->ctx, list);
+         if (page)
+             fz_drop_page(backend->ctx, page);
+         if (document)
+diff --git a/crates/preview_render/src/fingerprint.rs b/crates/preview_render/src/fingerprint.rs
+index 6b393b2..1e04e80 100644
+--- a/crates/preview_render/src/fingerprint.rs
++++ b/crates/preview_render/src/fingerprint.rs
+@@ -10,7 +10,23 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+     digest.update(b"tectonic-page-visual\0v5");
+     digest.update(page.width_bp.to_bits().to_be_bytes());
+     digest.update(page.height_bp.to_bits().to_be_bytes());
+-    for operation in &page.operations {
++    hash_operations(&mut digest, &page.operations, false);
++    hash_overlay(&mut digest, page);
++    digest.finalize().into()
++}
++
++/// Canonical identity of only the operations a raster prefix renders.
++pub(crate) fn prefix_digest(page: &PagePlan, end: usize) -> [u8; 32] {
++    let mut digest = Sha256::new();
++    digest.update(b"texyon-raster-prefix\0v1");
++    digest.update(page.width_bp.to_bits().to_be_bytes());
++    digest.update(page.height_bp.to_bits().to_be_bytes());
++    hash_operations(&mut digest, &page.operations[..end], true);
++    digest.finalize().into()
++}
++
++fn hash_operations(digest: &mut Sha256, operations: &[DrawOperation], prefix: bool) {
++    for operation in operations {
+         match operation {
+             DrawOperation::Rule {
+                 height,
+@@ -22,8 +38,8 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 for value in [height, width] {
+                     digest.update(value.to_be_bytes());
+                 }
+-                hash_matrix(&mut digest, *transform);
+-                hash_color(&mut digest, *color);
++                hash_matrix(digest, *transform);
++                hash_color(digest, *color);
+             }
+             DrawOperation::NativeGlyphs {
+                 identity,
+@@ -43,9 +59,9 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 digest.update((glyphs.len() as u64).to_be_bytes());
+                 for glyph in glyphs {
+                     digest.update(glyph.glyph_id.to_be_bytes());
+-                    hash_matrix(&mut digest, glyph.transform);
++                    hash_matrix(digest, glyph.transform);
+                 }
+-                hash_color(&mut digest, *color);
++                hash_color(digest, *color);
+                 digest.update(extend.to_be_bytes());
+                 digest.update(slant.to_be_bytes());
+                 digest.update(embolden.to_be_bytes());
+@@ -62,7 +78,7 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 digest.update([2]);
+                 digest.update(identity.0);
+                 digest.update([*kind as u8]);
+-                hash_matrix(&mut digest, *transform);
++                hash_matrix(digest, *transform);
+                 digest.update(page.to_be_bytes());
+                 digest.update(width.map(f32::to_bits).unwrap_or(u32::MAX).to_be_bytes());
+                 digest.update(height.map(f32::to_bits).unwrap_or(u32::MAX).to_be_bytes());
+@@ -80,11 +96,14 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 digest.update(program_identity.0);
+                 digest.update(encoding_identity.0);
+                 digest.update(scale.to_be_bytes());
++                if prefix {
++                    digest.update((chars.len() as u64).to_be_bytes());
++                }
+                 for character in chars {
+                     digest.update(character.character.to_be_bytes());
+-                    hash_matrix(&mut digest, character.transform);
++                    hash_matrix(digest, character.transform);
+                 }
+-                hash_color(&mut digest, *color);
++                hash_color(digest, *color);
+             }
+             DrawOperation::PathFill {
+                 path,
+@@ -93,10 +112,10 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 color,
+             } => {
+                 digest.update([4]);
+-                hash_path(&mut digest, path);
++                hash_path(digest, path);
+                 digest.update([u8::from(*even_odd)]);
+-                hash_matrix(&mut digest, *transform);
+-                hash_color(&mut digest, *color);
++                hash_matrix(digest, *transform);
++                hash_color(digest, *color);
+             }
+             DrawOperation::PathStroke {
+                 path,
+@@ -105,7 +124,7 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 color,
+             } => {
+                 digest.update([5]);
+-                hash_path(&mut digest, path);
++                hash_path(digest, path);
+                 digest.update(style.width.to_bits().to_be_bytes());
+                 digest.update(style.join.to_be_bytes());
+                 digest.update(style.cap.to_be_bytes());
+@@ -115,8 +134,8 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                     digest.update(value.to_bits().to_be_bytes());
+                 }
+                 digest.update(style.dash_phase.to_bits().to_be_bytes());
+-                hash_matrix(&mut digest, *transform);
+-                hash_color(&mut digest, *color);
++                hash_matrix(digest, *transform);
++                hash_color(digest, *color);
+             }
+             DrawOperation::ClipPath {
+                 path,
+@@ -124,15 +143,13 @@ pub(crate) fn page_digest(page: &PagePlan) -> [u8; 32] {
+                 transform,
+             } => {
+                 digest.update([6]);
+-                hash_path(&mut digest, path);
++                hash_path(digest, path);
+                 digest.update([u8::from(*even_odd)]);
+-                hash_matrix(&mut digest, *transform);
++                hash_matrix(digest, *transform);
+             }
+             DrawOperation::PopClip => digest.update([7]),
+         }
+     }
+-    hash_overlay(&mut digest, page);
+-    digest.finalize().into()
+ }
+ 
+ fn hash_path(digest: &mut Sha256, path: &Path) {
+diff --git a/crates/preview_render/src/render/mod.rs b/crates/preview_render/src/render/mod.rs
+index ac60281..a6a4279 100644
+--- a/crates/preview_render/src/render/mod.rs
++++ b/crates/preview_render/src/render/mod.rs
+@@ -13,7 +13,7 @@ use std::sync::Arc;
+ use texyon_xdv::{FileType, XdvParser};
+ 
+ use crate::backend::{Backend, FontId, FontStyle};
+-use crate::fingerprint::page_digest;
++use crate::fingerprint::{page_digest, prefix_digest};
+ use crate::pagesize::preamble_magnification;
+ use crate::resource::{Resource, ResourceIdentity, ResourceProvider};
+ use crate::units::{SP_TO_BP, fixed_16_16, sp_to_bp};
+@@ -373,7 +373,20 @@ impl<P: ResourceProvider> HotRenderer<P> {
+                 RenderError::InvalidSelection(format!("page {page_index} is not retained"))
+             })?;
+             backend.begin_page(page.width_bp, page.height_bp)?;
+-            for operation in &page.operations {
++            let mut first = 0;
++            if backend.supports_raster_prefix()
++                && let Some(end) = raster_prefix(page)
++            {
++                let digest = prefix_digest(page, end);
++                if !backend.restore_raster_prefix(digest) {
++                    for operation in &page.operations[..end] {
++                        draw(&resources, &mut fonts, backend, operation)?;
++                    }
++                    backend.remember_raster_prefix(digest);
++                }
++                first = end;
++            }
++            for operation in &page.operations[first..] {
+                 draw(&resources, &mut fonts, backend, operation)?;
+             }
+             rendered.push((page_index, backend.finish_page()?));
+@@ -537,6 +550,29 @@ fn draw<B: Backend>(
+     }
+ }
+ 
++// A saved bitmap can replace previous operations only with an empty clip stack.
++fn raster_prefix(page: &PagePlan) -> Option<usize> {
++    let mut depth = 0usize;
++    let mut end = None;
++    let mut embedded_pdf = false;
++    for (index, operation) in page.operations.iter().enumerate() {
++        match operation {
++            DrawOperation::ClipPath { .. } => depth += 1,
++            DrawOperation::PopClip => depth = depth.checked_sub(1)?,
++            DrawOperation::Image {
++                kind: ImageKind::Pdf,
++                ..
++            } => embedded_pdf = true,
++            _ => {}
++        }
++        if embedded_pdf && depth == 0 {
++            end = Some(index + 1);
++            embedded_pdf = false;
++        }
++    }
++    end
++}
++
+ fn shared_prefix(left: &[u8], right: &[u8]) -> usize {
+     const WORD: usize = std::mem::size_of::<usize>();
+     let limit = left.len().min(right.len());
+diff --git a/crates/wasm/src/session.rs b/crates/wasm/src/session.rs
+index cd4fc71..3e5a824 100644
+--- a/crates/wasm/src/session.rs
++++ b/crates/wasm/src/session.rs
+@@ -77,6 +77,7 @@ pub fn open(
+             primary: primary_name.to_owned(),
+             raster,
+             patches: false,
++            exact_viewport: false,
+             limits: ProtocolLimits::default(),
+         },
+         HostEngineSupport::new(support.clone(), Rc::clone(&messages)),
+diff --git a/crates/xtask/src/project.rs b/crates/xtask/src/project.rs
+index 10e0c32..71581f3 100644
+--- a/crates/xtask/src/project.rs
++++ b/crates/xtask/src/project.rs
+@@ -155,6 +155,7 @@ impl Project {
+             texts,
+             viewport,
+             scale,
++            raster_focus: None,
+         }
+     }
+ }
+diff --git a/crates/xtask/src/session.rs b/crates/xtask/src/session.rs
+index 5696ba5..f891c50 100644
+--- a/crates/xtask/src/session.rs
++++ b/crates/xtask/src/session.rs
+@@ -212,6 +212,8 @@ impl Session {
+             raster,
+             build_date: Some(BUILD_DATE),
+             patches: false,
++            initial_focus: None,
++            exact_viewport: false,
+         };
+         match self.exchange(&Request::Host(request))? {
+             Response::Ok => Ok(()),
+diff --git a/src/bin/texyon/commands/preview.rs b/src/bin/texyon/commands/preview.rs
+index 33a0258..20cbde1 100644
+--- a/src/bin/texyon/commands/preview.rs
++++ b/src/bin/texyon/commands/preview.rs
+@@ -182,6 +182,7 @@ fn open(
+             .map_or(Duration::ZERO, Duration::from_secs);
+     engine.deterministic = true;
+     engine.verify_rewinds = tuning.verify_rewinds;
++    engine.initial_focus = request.initial_focus.map(|focus| (focus.path, focus.line));
+     engine.ladder_target_bytes = tuning.ladder_bytes;
+     engine.ladder_hard_bytes = tuning
+         .ladder_bytes
+@@ -196,6 +197,7 @@ fn open(
+             primary: request.primary,
+             raster: request.raster,
+             patches: request.patches,
++            exact_viewport: request.exact_viewport,
+             limits: ProtocolLimits::default(),
+         },
+         support,

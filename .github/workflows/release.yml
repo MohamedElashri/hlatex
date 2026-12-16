@@ -23,7 +23,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: rustup toolchain install 1.92.0 --profile minimal --component rust-docs
       - run: rustup default 1.92.0
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --features texyon-preview
       - run: packaging/package-release.sh hlatex "$GITHUB_REF_NAME" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

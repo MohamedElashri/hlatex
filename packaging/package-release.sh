@@ -24,7 +24,7 @@ rustdoc="$(rustc --print sysroot)/share/doc/rust"
 cp -R "$rustdoc/licenses" "$stage/licenses/rust"
 cp "$rustdoc/COPYRIGHT-library.html" "$stage/licenses/rust/"
 if [[ $product == hlatex ]]; then
-    jq -er '["runtime-" + (.debian_snapshot_cutoff | split("T")[0]),
+    jq -er '[.runtime_release,
         .gvisor.release, .gvisor.archive_sha512] | join(" ")' profiles/academic-xe.lock.json >"$stage/RUNTIME"
 else
     engine_tag=$(cargo metadata --locked --format-version 1 --no-deps |

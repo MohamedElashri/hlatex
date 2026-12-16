@@ -24,7 +24,7 @@ jobs:
       - run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
       - run: rustup default 1.92.0
       - run: cargo fmt --all -- --check
-      - run: shellcheck install.sh packaging/*.sh profiles/export-runtime.sh tests/cli-smoke.sh
+      - run: shellcheck install.sh packaging/*.sh packaging/preview/*.sh profiles/export-runtime.sh tests/cli-smoke.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
       - run: cargo test --locked --all-features

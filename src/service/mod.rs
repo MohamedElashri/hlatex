@@ -333,7 +333,7 @@ async fn run(
             .then(checkpoint::Pool::new),
         #[cfg(feature = "texyon-preview")]
         fast_previews: (features.live_checkpoints
-            && std::env::var("HLATEX_TEXYON_PREVIEW").as_deref() == Ok("1")
+            && std::env::var("HLATEX_TEXYON_PREVIEW").as_deref() != Ok("0")
             && runner.supports_texyon())
         .then(fast_preview::Pool::default),
         runner,

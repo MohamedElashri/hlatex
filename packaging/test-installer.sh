@@ -13,17 +13,20 @@ export INSTALL_TEST_FIXTURES="$work/releases"
 export XDG_DATA_HOME="$work/data"
 export HLATEX_BIN_DIR="$work/bin"
 unset HLATEX_RUNTIME_ARCHIVE HLATEX_RUNTIME_ROOT HLATEX_RUNSC HLATEX_PROFILE HLATEX_SOCKET
-mkdir -p "$work/tools" "$INSTALL_TEST_FIXTURES/runtime"
+stock='runtime-20261212'
+current=$(jq -er .runtime_release "$root/profiles/academic-xe.lock.json")
+mkdir -p "$work/tools" "$INSTALL_TEST_FIXTURES/"{"$stock","$current"}
 if [[ -n ${HLATEX_TEST_DOWNLOADS:-} ]]; then
-    cp "$HLATEX_TEST_DOWNLOADS"/{academic.tar.gz,gvisor.tar.zstd} "$INSTALL_TEST_FIXTURES/runtime"
+    cp "$HLATEX_TEST_DOWNLOADS"/{academic.tar.gz,gvisor.tar.zstd} "$INSTALL_TEST_FIXTURES/$current"
 else
-    curl -fsSL --retry 3 https://github.com/MohamedElashri/hlatex/releases/download/runtime-20261212/academic.tar.gz \
-        -o "$INSTALL_TEST_FIXTURES/runtime/academic.tar.gz"
-    gvisor=$(jq -er .gvisor.release "$root/profiles/academic-xe.lock.json")
-    curl -fsSL --retry 3 "https://storage.googleapis.com/gvisor/releases/release/$gvisor/x86_64/gvisor.tar.zstd" \
-        -o "$INSTALL_TEST_FIXTURES/runtime/gvisor.tar.zstd"
+    HLATEX_KEEP_DOWNLOADS=1 "$root/packaging/fetch-runtime.sh" academic "$INSTALL_TEST_FIXTURES/$current"
 fi
-(cd "$INSTALL_TEST_FIXTURES/runtime" && sha256sum academic.tar.gz >SHA256SUMS)
+curl -fsSL --retry 3 "https://github.com/MohamedElashri/hlatex/releases/download/$stock/academic.tar.gz" \
+    -o "$INSTALL_TEST_FIXTURES/$stock/academic.tar.gz"
+for runtime in "$stock" "$current"; do
+    (cd "$INSTALL_TEST_FIXTURES/$runtime" && sha256sum academic.tar.gz >SHA256SUMS)
+done
+ln -s "$INSTALL_TEST_FIXTURES/$current/gvisor.tar.zstd" "$INSTALL_TEST_FIXTURES/gvisor.tar.zstd"
 
 archive() {
     local product=$1 executable=$2 version=$3 engine_tag=${4:-}
@@ -32,7 +35,7 @@ archive() {
     install -m 755 "$executable" "$work/stage/bin/$product"
     printf '%s\n' "$version" >"$work/stage/VERSION"
     if [[ $product == hlatex ]]; then
-        jq -er '["runtime-" + (.debian_snapshot_cutoff | split("T")[0]),
+        jq -er '[.runtime_release,
             .gvisor.release, .gvisor.archive_sha512] | join(" ")' "$root/profiles/academic-xe.lock.json" >"$work/stage/RUNTIME"
     elif [[ $product == scrip ]]; then
         printf '%s\n' "$engine_tag" >"$work/stage/HLATEX_VERSION"
@@ -75,9 +78,9 @@ out = Path(args[args.index("--output") + 1])
 root = Path(os.environ["INSTALL_TEST_FIXTURES"])
 parts = urlparse(url).path.split("/")
 if url.startswith("https://storage.googleapis.com/"):
-    source = root / "runtime/gvisor.tar.zstd"
-elif parts[4] == "download" and parts[5] == "runtime-20261212":
-    source = root / "runtime" / parts[-1]
+    source = root / "gvisor.tar.zstd"
+elif parts[4] == "download" and parts[5].startswith("runtime-"):
+    source = root / parts[5] / parts[-1]
 else:
     source = root / parts[2] / parts[5] / parts[-1]
 if source.name == "academic.tar.gz":
@@ -103,6 +106,11 @@ sh "$root/install.sh" --version=v0.1.0
 "$HLATEX_BIN_DIR/hlatex" doctor
 test "$(stat -c %a "$XDG_DATA_HOME/hlatex")" = 700
 previous=$(readlink "$HLATEX_BIN_DIR/hlatex")
+if sh "$root/install.sh" --version="v$engine_version"; then
+    printf 'Interrupted runtime upgrade should fail.\n' >&2
+    exit 1
+fi
+test "$(readlink "$HLATEX_BIN_DIR/hlatex")" = "$previous"
 sh "$root/install.sh" --version="v$engine_version"
 test "$(readlink "$HLATEX_BIN_DIR/hlatex")" != "$previous"
 test -x "$previous"
