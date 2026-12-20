@@ -9,7 +9,7 @@ use crate::profile::{JobLimits, LIMITS};
 use crate::snapshot::{Snapshot, portable_relative};
 
 use super::supervise::Resident;
-use super::{Cancellation, Feedback, MIB, Runner, completed, storage_error};
+use super::{Cancellation, Feedback, FirstPass, MIB, Runner, TexRender, completed, storage_error};
 
 pub(super) const RENDER_SCRIPT: &str = include_str!("render.sh");
 const PNG_CAP: usize = 64 * 1024 * 1024;
@@ -95,12 +95,15 @@ impl RasterWorker {
         page: usize,
         deadline: Instant,
         cancellation: &Cancellation,
-    ) -> Result<RenderedPage, BuildError> {
+    ) -> Result<Option<RenderedPage>, BuildError> {
         let started = Instant::now();
         self.worker
             .send(format!("{page}\n").as_bytes(), deadline, cancellation)?;
         let mut length = [0; 12];
         self.worker.read(&mut length, deadline, cancellation)?;
+        if length == *b"000000000000" {
+            return Ok(None);
+        }
         let length = std::str::from_utf8(&length)
             .ok()
             .and_then(|text| text.parse::<usize>().ok())
@@ -112,7 +115,7 @@ impl RasterWorker {
         if rendered.physical_page != page {
             return Err(miss("renderer returned a different page"));
         }
-        Ok(rendered)
+        Ok(Some(rendered))
     }
 }
 
@@ -206,37 +209,52 @@ impl Runner {
     pub(crate) fn initial_preview_image(
         &self,
         snapshot: &Snapshot,
-        mut limits: JobLimits,
         cancellation: &Cancellation,
-    ) -> Result<PreviewImage, BuildError> {
-        // A short startup overrun should still produce provisional pixels before
-        // the first complete, multipass verification.
-        limits.wall_ms = limits.wall_ms.max(2_500);
-        let deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
-        let pass = self.tex(snapshot, None, limits, deadline, cancellation, Some(""))?;
+    ) -> Result<(PreviewImage, Option<FirstPass>), BuildError> {
+        let started = Instant::now();
+        let pass = self.tex(
+            snapshot,
+            Some(&Feedback::default()),
+            LIMITS.verification,
+            started + Duration::from_millis(2_500),
+            cancellation,
+            Some(TexRender::Opening),
+        )?;
         if let Some((tex, raster)) = pass.raster_timing {
             crate::timing::milliseconds("first_page.guest_tex", tex as f64);
             crate::timing::milliseconds("first_page.guest_raster", raster as f64);
         }
-        let (output, range) = pass.raster.expect("combined raster");
-        let (page, payload) = split_raster(&output[range])?;
+        let (output, range) = pass
+            .raster
+            .as_ref()
+            .ok_or_else(|| miss("missing first-page raster"))?;
+        let (page, payload) = split_raster(&output[range.clone()])?;
         if page != 1 {
             return Err(miss("renderer returned a different first page"));
         }
-        if payload.starts_with(b"P6\n") {
+        let image = if payload.starts_with(b"P6\n") {
             let (width, height, rgb) = rgb_pixels(payload)?;
             if width > 4096 || height > 4096 {
-                return encode_rgb_image(width, height, rgb).map(PreviewImage::Png);
+                PreviewImage::Png(encode_rgb_image(width, height, rgb)?)
+            } else {
+                PreviewImage::Rgb {
+                    pixels: rgb.to_vec(),
+                    width,
+                    height,
+                }
             }
-            Ok(PreviewImage::Rgb {
-                pixels: rgb.to_vec(),
-                width,
-                height,
-            })
         } else {
             png_dimensions(payload)?;
-            Ok(PreviewImage::Png(payload.to_vec()))
-        }
+            PreviewImage::Png(payload.to_vec())
+        };
+        Ok((
+            image,
+            (!pass.artifacts.is_empty() && !pass.artifacts[1].truncated).then(|| FirstPass {
+                turn: pass,
+                elapsed: started.elapsed(),
+                usage: cancellation.usage(),
+            }),
+        ))
     }
 
     fn preview_until(
@@ -257,7 +275,7 @@ impl Runner {
                 limits,
                 deadline,
                 cancellation,
-                Some(&input_arg),
+                Some(TexRender::Preview(&input_arg)),
             )?;
             let (output, range) = pass.raster.expect("combined raster");
             let mut page = read_render(&output[range], anchor, started, true)?;
@@ -380,6 +398,13 @@ impl Runner {
         deadline: Instant,
         cancellation: &Cancellation,
     ) -> Result<Vec<u8>, BuildError> {
+        cancellation.check()?;
+        if Instant::now() >= deadline {
+            return Err(super::runner_error(
+                ErrorCode::TimeLimit,
+                "page raster deadline reached before staging inputs",
+            ));
+        }
         let input = self.job_dir("hlatex-page-input-")?;
         let source = input.path().join("input");
         fs::create_dir(&source).map_err(storage_error)?;
@@ -468,7 +493,10 @@ fn read_source_location(stdout: &[u8]) -> Option<Location> {
     None
 }
 
-fn sync_anchor(snapshot: &Snapshot, anchor: Option<&Anchor>) -> Result<String, BuildError> {
+pub(crate) fn sync_anchor(
+    snapshot: &Snapshot,
+    anchor: Option<&Anchor>,
+) -> Result<String, BuildError> {
     match anchor {
         Some(anchor) => sync_argument(anchor, snapshot.file(&anchor.path)),
         None => Ok(String::new()),
@@ -482,6 +510,16 @@ pub(super) fn read_render(
     combined: bool,
 ) -> Result<RenderedPage, BuildError> {
     let (page, payload) = split_raster(stdout)?;
+    decode_raster(page, payload, anchor, started, combined)
+}
+
+pub(super) fn decode_raster(
+    page: usize,
+    payload: &[u8],
+    anchor: Option<&Anchor>,
+    started: Instant,
+    combined: bool,
+) -> Result<RenderedPage, BuildError> {
     let (png, encode_ms) = if payload.starts_with(b"P6\n") {
         let start = Instant::now();
         let png = encode_rgb(payload)?;
@@ -492,7 +530,7 @@ pub(super) fn read_render(
     rendered_png(page, png, anchor, started, combined, encode_ms)
 }
 
-fn split_raster(stdout: &[u8]) -> Result<(usize, &[u8]), BuildError> {
+pub(super) fn split_raster(stdout: &[u8]) -> Result<(usize, &[u8]), BuildError> {
     let end = stdout
         .iter()
         .take(6)

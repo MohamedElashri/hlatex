@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -56,8 +56,8 @@ pub enum EntryContent {
 
 #[derive(Clone)]
 pub struct Snapshot {
-    manifest: SnapshotManifest,
-    files: BTreeMap<String, Arc<[u8]>>,
+    manifest: Arc<SnapshotManifest>,
+    files: Arc<BTreeMap<String, Arc<Vec<u8>>>>,
     source: Option<Arc<LocalSource>>,
 }
 
@@ -97,6 +97,24 @@ struct LocalSource {
     excluded: HashSet<String>,
     #[cfg(feature = "texyon-preview")]
     tree_sha256: Sha256Digest,
+}
+
+impl LocalSource {
+    fn check(&self, root: &str) -> Result<(), BuildError> {
+        let dir = directory(&self.path).map_err(|_| changed(root))?;
+        let observe = || {
+            unix::fstat(&dir)
+                .map(Observation::new)
+                .map_err(|_| changed(root))
+        };
+        if observe()? != self.root
+            || !observations_match(&dir, &self.excluded, &self.entries)
+            || observe()? != self.root
+        {
+            return Err(changed(root));
+        }
+        Ok(())
+    }
 }
 
 impl SnapshotManifest {
@@ -208,7 +226,7 @@ impl SnapshotManifest {
         Ok(())
     }
 
-    fn check_profile(&self, profile: &Profile) -> Result<(), BuildError> {
+    pub(crate) fn check_profile(&self, profile: &Profile) -> Result<(), BuildError> {
         if self.profile == profile.id() && self.profile_sha256 == profile.digest() {
             Ok(())
         } else {
@@ -240,9 +258,9 @@ impl Snapshot {
         let manifest =
             SnapshotManifest::remote(self.manifest.project_scope, root.clone(), entries, profile)?;
         let mut files = self.files.clone();
-        files.insert(root.clone(), bytes.into());
+        Arc::make_mut(&mut files).insert(root.clone(), bytes.into());
         Ok(Self {
-            manifest,
+            manifest: Arc::new(manifest),
             files,
             source: None,
         })
@@ -251,26 +269,33 @@ impl Snapshot {
     pub(crate) fn from_manifest(
         manifest: SnapshotManifest,
         profile: &Profile,
-        mut load: impl FnMut(Sha256Digest, u64) -> Result<Box<[u8]>, BuildError>,
+        mut load: impl FnMut(Sha256Digest, u64) -> Result<Vec<u8>, BuildError>,
     ) -> Result<Self, BuildError> {
         manifest.validate(profile)?;
         let mut files = BTreeMap::new();
+        let mut blobs = HashMap::new();
         for entry in &manifest.entries {
             if let EntryContent::File { bytes, sha256 } = entry.content {
-                let data = load(sha256, bytes)?;
-                if data.len() as u64 != bytes || Sha256Digest::of(&data) != sha256 {
-                    return Err(input_error(
-                        ErrorCode::StorageError,
-                        "snapshot blob failed verification",
-                    )
-                    .at(&entry.path));
-                }
-                files.insert(entry.path.clone(), data.into());
+                let blob = match blobs.entry((sha256, bytes)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let data = load(sha256, bytes)?;
+                        if data.len() as u64 != bytes || Sha256Digest::of(&data) != sha256 {
+                            return Err(input_error(
+                                ErrorCode::StorageError,
+                                "snapshot blob failed verification",
+                            )
+                            .at(&entry.path));
+                        }
+                        slot.insert(Arc::new(data))
+                    }
+                };
+                files.insert(entry.path.clone(), blob.clone());
             }
         }
         Ok(Self {
-            manifest,
-            files,
+            manifest: Arc::new(manifest),
+            files: Arc::new(files),
             source: None,
         })
     }
@@ -304,12 +329,12 @@ impl Snapshot {
         bytes: Vec<u8>,
         profile: &Profile,
     ) -> Result<(), BuildError> {
-        let manifest = &mut self.manifest;
+        let manifest = &self.manifest;
         manifest.check_profile(profile)?;
         if self
             .files
             .get(path)
-            .is_some_and(|current| current.as_ref() == bytes)
+            .is_some_and(|current| current.as_slice() == bytes.as_slice())
         {
             return Ok(());
         }
@@ -319,18 +344,18 @@ impl Snapshot {
             .entries
             .binary_search_by(|entry| entry.path.as_str().cmp(path))
             .map_err(|_| invalid())?;
-        let entry = &mut manifest.entries[index];
         let EntryContent::File {
             bytes: previous_size,
             ..
-        } = entry.content
+        } = manifest.entries[index].content
         else {
             return Err(invalid());
         };
         let size = bytes.len() as u64;
         let total = add_bytes(manifest.source_bytes - previous_size, size)?;
         // All path, mode and clock metadata was validated when the snapshot was created.
-        entry.content = EntryContent::File {
+        let manifest = Arc::make_mut(&mut self.manifest);
+        manifest.entries[index].content = EntryContent::File {
             bytes: size,
             sha256: Sha256Digest::of(&bytes),
         };
@@ -342,7 +367,7 @@ impl Snapshot {
             &manifest.root,
             manifest.profile_sha256,
         );
-        self.files.insert(path.into(), bytes.into());
+        Arc::make_mut(&mut self.files).insert(path.into(), bytes.into());
         Ok(())
     }
 
@@ -351,7 +376,60 @@ impl Snapshot {
     }
 
     pub fn file(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(AsRef::as_ref)
+        self.files.get(path).map(|data| data.as_slice())
+    }
+
+    pub(crate) fn shared_file(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.files.get(path).cloned()
+    }
+
+    pub(crate) fn shared_manifest(&self) -> Arc<SnapshotManifest> {
+        self.manifest.clone()
+    }
+
+    /// Refresh an exclusively owned sandbox source tree with the same layout.
+    /// The caller discards the tree if a replacement fails.
+    pub(crate) fn refresh_materialized(
+        &self,
+        previous: &SnapshotManifest,
+        root: &Path,
+        work: &Path,
+    ) -> io::Result<bool> {
+        let current = &self.manifest;
+        if current.project_scope != previous.project_scope
+            || current.profile_sha256 != previous.profile_sha256
+            || current.root != previous.root
+            || current.entries.len() != previous.entries.len()
+            || !current
+                .entries
+                .iter()
+                .zip(&previous.entries)
+                .all(|(new, old)| {
+                    new.path == old.path
+                        && new.mode == old.mode
+                        && (new.content == EntryContent::Directory)
+                            == (old.content == EntryContent::Directory)
+                })
+        {
+            return Ok(false);
+        }
+
+        let times = source_times();
+        let mut changed_directories = HashSet::new();
+        for (new, old) in current.entries.iter().zip(&previous.entries) {
+            if new.content == old.content {
+                continue;
+            }
+            let path = root.join(&new.path);
+            let mut file = tempfile::NamedTempFile::new_in(work)?;
+            write_source_file(file.as_file_mut(), &self.files[&new.path], new.mode, times)?;
+            file.persist(&path).map_err(|error| error.error)?;
+            changed_directories.insert(path.parent().expect("staged file parent").to_owned());
+        }
+        for path in changed_directories {
+            File::open(path)?.set_times(times)?;
+        }
+        Ok(true)
     }
 
     /// Create a private directory with a sandbox-ready source view under src/.
@@ -433,23 +511,21 @@ impl Snapshot {
 
     /// Check that the local tree still matches the observations made during capture.
     pub fn check_current_source(&self) -> Result<(), BuildError> {
+        if let Some(source) = &self.source {
+            source.check(&self.manifest.root)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_current_source_async(&self) -> Result<(), BuildError> {
         let Some(source) = &self.source else {
             return Ok(());
         };
-        let root = &self.manifest.root;
-        let dir = directory(&source.path).map_err(|_| changed(root))?;
-        let observe = || {
-            unix::fstat(&dir)
-                .map(Observation::new)
-                .map_err(|_| changed(root))
-        };
-        if observe()? != source.root
-            || scan(&dir, root, &source.excluded).map_err(|_| changed(root))? != source.entries
-            || observe()? != source.root
-        {
-            return Err(changed(root));
-        }
-        Ok(())
+        let source = source.clone();
+        let root = self.manifest.root.clone();
+        tokio::task::spawn_blocking(move || source.check(&root))
+            .await
+            .map_err(|error| input_error(ErrorCode::StorageError, error.to_string()))?
     }
 
     #[cfg(feature = "texyon-preview")]
@@ -496,8 +572,7 @@ impl Snapshot {
 
     fn write_copy(&self, root: &Path) -> io::Result<()> {
         fs::set_permissions(root, Permissions::from_mode(DIRECTORY_MODE))?;
-        let epoch = UNIX_EPOCH + Duration::from_secs(FIXED_CLOCK.source_date_epoch);
-        let times = FileTimes::new().set_modified(epoch).set_accessed(epoch);
+        let times = source_times();
         for entry in &self.manifest.entries {
             let path = root.join(&entry.path);
             match entry.content {
@@ -511,9 +586,7 @@ impl Snapshot {
                         .create_new(true)
                         .mode(0o600)
                         .open(path)?;
-                    file.write_all(&self.files[&entry.path])?;
-                    file.set_permissions(Permissions::from_mode(entry.mode))?;
-                    file.set_times(times)?;
+                    write_source_file(&mut file, &self.files[&entry.path], entry.mode, times)?;
                 }
             }
         }
@@ -524,6 +597,17 @@ impl Snapshot {
         }
         File::open(root)?.set_times(times)
     }
+}
+
+fn source_times() -> FileTimes {
+    let epoch = UNIX_EPOCH + Duration::from_secs(FIXED_CLOCK.source_date_epoch);
+    FileTimes::new().set_modified(epoch).set_accessed(epoch)
+}
+
+fn write_source_file(file: &mut File, bytes: &[u8], mode: u32, times: FileTimes) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.set_permissions(Permissions::from_mode(mode))?;
+    file.set_times(times)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -587,10 +671,12 @@ fn capture(
     if start.get(root) != Some(&first_main) {
         return Err(changed(root));
     }
-    let mut files = BTreeMap::new();
-    let mut entries = Vec::with_capacity(start.len());
-    let mut source_directories = HashSet::from([first_root.id]);
-    let mut source_bytes = 0;
+    let mut scope = IdentityHash::new(b"hlatex/local-project/v1");
+    scope.field(&rustix::process::geteuid().as_raw().to_be_bytes());
+    scope.field(&first_root.id.device.to_be_bytes());
+    scope.field(&first_root.id.inode.to_be_bytes());
+    let project_scope = scope.finish();
+    let profile_sha256 = profile.digest();
     let previous = previous.and_then(|snapshot| {
         let source = snapshot.source.as_ref()?;
         (source.path == project_dir
@@ -598,6 +684,34 @@ fn capture(
             && source.excluded == excluded)
             .then_some((snapshot, source))
     });
+    let revalidate = || {
+        let current = directory(&project_dir).map_err(|_| changed(root))?;
+        let current_stat = unix::fstat(&current).map_err(|_| changed(root))?;
+        if first_root != Observation::new(current_stat)
+            || !observations_match(&base, &excluded, &start)
+            || first_root != Observation::new(unix::fstat(&base).map_err(|_| changed(root))?)
+        {
+            return Err(changed(root));
+        }
+        Ok(())
+    };
+    if let Some((snapshot, source)) = previous
+        && snapshot.manifest.root == root
+        && snapshot.manifest.profile == profile.id()
+        && snapshot.manifest.profile_sha256 == profile_sha256
+        && snapshot.manifest.project_scope == project_scope
+        && source.root == first_root
+        && source.entries == start
+    {
+        before_revalidation();
+        revalidate()?;
+        return Ok(snapshot.clone());
+    }
+
+    let mut files = BTreeMap::new();
+    let mut entries = Vec::with_capacity(start.len());
+    let mut source_directories = HashSet::from([first_root.id]);
+    let mut source_bytes = 0;
     for (path, expected) in &start {
         let (mode, content) = if expected.kind() == FileType::Directory {
             source_directories.insert(expected.id);
@@ -643,21 +757,8 @@ fn capture(
         });
     }
     before_revalidation();
-    let current = directory(&project_dir).map_err(|_| changed(root))?;
-    let current_stat = unix::fstat(&current).map_err(|_| changed(root))?;
-    if first_root != Observation::new(current_stat)
-        || start != scan(&base, root, &excluded).map_err(|_| changed(root))?
-        || first_root != Observation::new(unix::fstat(&base).map_err(|_| changed(root))?)
-    {
-        return Err(changed(root));
-    }
-    let mut scope = IdentityHash::new(b"hlatex/local-project/v1");
-    scope.field(&rustix::process::geteuid().as_raw().to_be_bytes());
-    scope.field(&first_root.id.device.to_be_bytes());
-    scope.field(&first_root.id.inode.to_be_bytes());
-    let project_scope = scope.finish();
+    revalidate()?;
     let tree_sha256 = tree_digest(&entries);
-    let profile_sha256 = profile.digest();
     let manifest = SnapshotManifest {
         schema_version: SCHEMA,
         project_scope,
@@ -672,8 +773,8 @@ fn capture(
     };
     manifest.validate(profile)?;
     Ok(Snapshot {
-        manifest,
-        files,
+        manifest: Arc::new(manifest),
+        files: Arc::new(files),
         source: Some(Arc::new(LocalSource {
             path: project_dir,
             root: first_root,
@@ -705,8 +806,63 @@ fn scan(
 ) -> Result<BTreeMap<String, Observation>, BuildError> {
     let mut entries = BTreeMap::new();
     let mut folded = HashSet::new();
-    let mut pending = vec![String::new()];
     let mut total = 0;
+    walk_source(base, excluded, |path| {
+        check_limits(entries.len() + 1, total)?;
+        validate_path(path, root, &mut folded)?;
+        let observed = observe_entry(base, path)?;
+        let kind = observed.kind();
+        match kind {
+            FileType::Directory => {}
+            FileType::RegularFile if observed.links == 1 => {
+                let size = u64::try_from(observed.size).map_err(|_| changed(path))?;
+                total = add_bytes(total, size)?;
+            }
+            _ => {
+                return Err(input_error(
+                    ErrorCode::UnsupportedFile,
+                    "source entries must be directories or regular files with one link",
+                )
+                .at(path));
+            }
+        }
+        entries.insert(path.to_owned(), observed);
+        Ok(kind)
+    })?;
+    Ok(entries)
+}
+
+fn observations_match(
+    base: &OwnedFd,
+    excluded: &HashSet<String>,
+    expected: &BTreeMap<String, Observation>,
+) -> bool {
+    // Matching the already-validated paths and observations also matches their
+    // names, types, sizes and limits. Keep checking the entire directory listing.
+    let mut seen = HashSet::with_capacity(expected.len());
+    let result = walk_source(base, excluded, |path| {
+        let (key, previous) = expected.get_key_value(path).ok_or_else(|| changed(path))?;
+        if !seen.insert(key.as_str()) || observe_entry(base, path)? != *previous {
+            return Err(changed(path));
+        }
+        Ok(previous.kind())
+    });
+    result.is_ok() && seen.len() == expected.len()
+}
+
+fn observe_entry(base: &OwnedFd, path: &str) -> Result<Observation, BuildError> {
+    let fd = open_source(base, path)?;
+    unix::fstat(fd)
+        .map(Observation::new)
+        .map_err(|error| snapshot_io(error, path))
+}
+
+fn walk_source(
+    base: &OwnedFd,
+    excluded: &HashSet<String>,
+    mut visit: impl FnMut(&str) -> Result<FileType, BuildError>,
+) -> Result<(), BuildError> {
+    let mut pending = vec![String::new()];
     while let Some(parent) = pending.pop() {
         let path = if parent.is_empty() { "." } else { &parent };
         let handle = open_source(base, path)?;
@@ -734,29 +890,12 @@ fn scan(
             if excluded.contains(&child) {
                 continue;
             }
-            check_limits(entries.len() + 1, total)?;
-            validate_path(&child, root, &mut folded)?;
-            let fd = open_source(base, &child)?;
-            let observed =
-                Observation::new(unix::fstat(fd).map_err(|error| snapshot_io(error, &child))?);
-            match observed.kind() {
-                FileType::Directory => pending.push(child.clone()),
-                FileType::RegularFile if observed.links == 1 => {
-                    let size = u64::try_from(observed.size).map_err(|_| changed(&child))?;
-                    total = add_bytes(total, size)?;
-                }
-                _ => {
-                    return Err(input_error(
-                        ErrorCode::UnsupportedFile,
-                        "source entries must be directories or regular files with one link",
-                    )
-                    .at(&child));
-                }
+            if visit(&child)? == FileType::Directory {
+                pending.push(child);
             }
-            entries.insert(child, observed);
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn open_source(base: &OwnedFd, path: &str) -> Result<OwnedFd, BuildError> {
@@ -780,11 +919,7 @@ fn open_source(base: &OwnedFd, path: &str) -> Result<OwnedFd, BuildError> {
     })
 }
 
-fn capture_file(
-    base: &OwnedFd,
-    path: &str,
-    expected: Observation,
-) -> Result<Box<[u8]>, BuildError> {
+fn capture_file(base: &OwnedFd, path: &str, expected: Observation) -> Result<Vec<u8>, BuildError> {
     let handle = open_source(base, path)?;
     let current = unix::fstat(&handle).map_err(|error| snapshot_io(error, path))?;
     if Observation::new(current) != expected {
@@ -795,7 +930,7 @@ fn capture_file(
         io::ErrorKind::UnexpectedEof => changed(path),
         _ => input_error(ErrorCode::StorageError, error.to_string()).at(path),
     };
-    let mut bytes = vec![0; expected.size as usize].into_boxed_slice();
+    let mut bytes = vec![0; expected.size as usize];
     file.read_exact(&mut bytes).map_err(read_error)?;
     let trailing = file.read(&mut [0]).map_err(read_error)?;
     let after = unix::fstat(file).map_err(|error| snapshot_io(error, path))?;
@@ -992,6 +1127,88 @@ fn output_stat_error(error: Errno) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn refresh_changes_only_the_requested_file_and_rejects_a_new_layout() {
+        let project = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let profile = Profile::resolve(DEFAULT_PROFILE).unwrap();
+        fs::write(project.path().join("main.tex"), "original").unwrap();
+        fs::create_dir(project.path().join("figures")).unwrap();
+        fs::write(project.path().join("figures/unused.png"), b"retained").unwrap();
+        let snapshot = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+        snapshot.materialize(&work.path().join("project")).unwrap();
+        let staged = work.path().join("project/src");
+        let asset = staged.join("figures/unused.png");
+        let inode = fs::metadata(&asset).unwrap().ino();
+
+        let mut edited = snapshot.clone();
+        edited
+            .replace_file("main.tex", b"changed".to_vec(), &profile)
+            .unwrap();
+        assert!(
+            edited
+                .refresh_materialized(snapshot.manifest(), &staged, work.path())
+                .unwrap()
+        );
+        assert_eq!(fs::read(staged.join("main.tex")).unwrap(), b"changed");
+        assert_eq!(fs::metadata(asset).unwrap().ino(), inode);
+        for path in [&staged, &staged.join("main.tex")] {
+            assert_eq!(
+                fs::metadata(path).unwrap().mtime(),
+                FIXED_CLOCK.source_date_epoch as i64
+            );
+        }
+
+        fs::write(project.path().join("new.tex"), "new").unwrap();
+        let reshaped = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+        assert!(
+            !reshaped
+                .refresh_materialized(edited.manifest(), &staged, work.path())
+                .unwrap()
+        );
+        assert_eq!(fs::read(staged.join("main.tex")).unwrap(), b"changed");
+        assert!(!staged.join("new.tex").exists());
+    }
+
+    #[test]
+    fn remote_snapshot_validates_and_shares_identical_blobs() {
+        let project = tempfile::tempdir().unwrap();
+        let contents = b"identical source bytes";
+        fs::write(project.path().join("main.tex"), contents).unwrap();
+        fs::write(project.path().join("copy.tex"), contents).unwrap();
+        let profile = Profile::resolve(crate::profile::DEFAULT_PROFILE).unwrap();
+        let local = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+        let mut reads = 0;
+        let remote = Snapshot::from_manifest(local.manifest().clone(), &profile, |_, _| {
+            reads += 1;
+            Ok(contents.to_vec())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert!(Arc::ptr_eq(
+            &remote.files["main.tex"],
+            &remote.files["copy.tex"]
+        ));
+        assert!(
+            Snapshot::from_manifest(local.manifest().clone(), &profile, |_, size| {
+                Ok(vec![0; size as usize])
+            })
+            .is_err()
+        );
+        for invalid in [
+            b"short".as_slice(),
+            b"identical source bytes with trailing data".as_slice(),
+        ] {
+            assert!(
+                Snapshot::from_manifest(local.manifest().clone(), &profile, |_, _| Ok(
+                    invalid.to_vec()
+                ))
+                .is_err()
+            );
+        }
+    }
     use crate::profile::DEFAULT_PROFILE;
 
     #[test]
@@ -1086,6 +1303,11 @@ mod tests {
         let original = cache
             .capture_project(directory.path(), "main.tex", &profile, &[])
             .unwrap();
+        let unchanged = cache
+            .capture_project(directory.path(), "main.tex", &profile, &[])
+            .unwrap();
+        assert!(Arc::ptr_eq(&original.manifest, &unchanged.manifest));
+        assert!(Arc::ptr_eq(&original.files, &unchanged.files));
         assert_eq!(original.file("main.tex"), Some(b"first".as_slice()));
         assert!(Arc::ptr_eq(
             &first.files["figure.pdf"],
@@ -1129,17 +1351,28 @@ mod tests {
             },
             |dir| fs::write(dir.join("new.tex"), b"new").unwrap(),
         ];
-        for mutate in mutations {
-            let work = tempfile::tempdir().unwrap();
-            let dir = work.path().join("project");
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("main.tex"), b"old").unwrap();
-            let result = capture(&dir, "main.tex", &profile, HashSet::new(), None, || {
-                std::thread::scope(|scope| scope.spawn(|| mutate(&dir)).join().unwrap());
-            });
-            let error = result.err().expect("concurrent change must be rejected");
-            assert_eq!(error.code, ErrorCode::SourceChanged, "{error}");
-            assert!(error.retryable);
+        for use_cache in [false, true] {
+            for mutate in mutations {
+                let work = tempfile::tempdir().unwrap();
+                let dir = work.path().join("project");
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("main.tex"), b"old").unwrap();
+                let prior =
+                    use_cache.then(|| Snapshot::capture(&dir, "main.tex", &profile).unwrap());
+                let result = capture(
+                    &dir,
+                    "main.tex",
+                    &profile,
+                    HashSet::new(),
+                    prior.as_ref(),
+                    || {
+                        std::thread::scope(|scope| scope.spawn(|| mutate(&dir)).join().unwrap());
+                    },
+                );
+                let error = result.err().expect("concurrent change must be rejected");
+                assert_eq!(error.code, ErrorCode::SourceChanged, "{error}");
+                assert!(error.retryable);
+            }
         }
     }
 }

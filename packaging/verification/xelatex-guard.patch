@@ -1,0 +1,66 @@
+--- a/texk/web2c/xetex0.c
++++ b/texk/web2c/xetex0.c
+@@ -1,5 +1,19 @@
+ #define EXTERN extern
+ #include "xetexd.h"
++#include <stdlib.h>
++#include <stdio.h>
++
++/* A checkpointed pass must use an ordinary worker if the input observes
++   XeTeX's live timers or internal random state. */
++static void hlatex_require_fresh_engine(const char *primitive)
++{
++  const char *guard = getenv("HLATEX_GUARD_RETAINED_PREAMBLE");
++  if (guard && guard[0] == '1' && guard[1] == '\0') {
++    fprintf(stderr, "HLATEX replay requires a fresh engine: %s\n", primitive);
++    exit(86);
++  }
++}
++
+
+ void
+ println ( void )
+@@ -2639,6 +2653,7 @@
+ {
+   register integer Result; getmicrointerval_regmem
+   integer s, m  ;
++  hlatex_require_fresh_engine("elapsedtime");
+   secondsandmicros ( s , m ) ;
+   if ( ( s - epochseconds ) > 32767 )
+   Result = 2147483647L ;
+@@ -10811,6 +10826,7 @@
+           curval = getmicrointerval () ;
+           break ;
+         case 18 :
++	  hlatex_require_fresh_engine("randomseed");
+           curval = randomseed ;
+           break ;
+         case 17 :
+@@ -13191,9 +13207,11 @@
+     printint ( curval ) ;
+     break ;
+   case 29 :
++    hlatex_require_fresh_engine("uniformdeviate");
+     printint ( unifrand ( curval ) ) ;
+     break ;
+   case 30 :
++    hlatex_require_fresh_engine("normaldeviate");
+     printint ( normrand () ) ;
+     break ;
+   case 38 :
+@@ -31278,6 +31296,7 @@
+     break ;
+   case 33 :
+     {
++      hlatex_require_fresh_engine("resettimer");
+       secondsandmicros ( epochseconds , microseconds ) ;
+     }
+     break ;
+@@ -31286,6 +31305,7 @@
+       scanint () ;
+       if ( curval < 0 )
+       curval = - (integer) curval ;
++      hlatex_require_fresh_engine("setrandomseed");
+       randomseed = curval ;
+       initrandoms ( randomseed ) ;
+     }

@@ -1,5 +1,6 @@
 //! Owner-scoped local revision and verified build service.
 
+mod aux_prediction;
 mod chapter;
 mod checkpoint;
 pub mod client;
@@ -16,40 +17,51 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response, Sse, sse};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::build::{converge_observed, exact_key};
+use crate::build::{
+    BuildPreview, Candidate, PredictedPass, VerifiedManifest, converge_observed, exact_key,
+};
 use crate::model::{BuildError, ErrorCode, Location, Sha256Digest, Stage};
 use crate::profile::{JobLimits, LIMITS, Profile};
 use crate::runner::{
-    Anchor, Artifact, Cancellation, Feedback, MAX_CHECKPOINT_SOURCE, RasterWorker, RenderedPage,
-    Runner,
+    Anchor, Artifact, Cancellation, Feedback, MAX_CHECKPOINT_SOURCE, PREDICTED_RASTER_SLICE,
+    PredictedRaster, RasterWorker, RenderedPage, Runner, STREAMED_ROOT_AUX_BYTES, sync_anchor,
 };
 use crate::snapshot::{
     EntryContent, Snapshot, SnapshotManifest, portable_relative, snapshot_digest,
 };
 pub use hosted::{HostedDraft, HostedFrame, HostedImage, HostedPreviews};
 pub use search::{PdfMatch, PdfRect, PdfSearch};
-use store::{Intent, Request, Reuse, SnapshotUpdate, Store, VerifiedHead, project_scope};
+use store::{
+    Accepted, EditReceipt, EditUpdate, Intent, Request, Reuse, SnapshotUpdate, Store, VerifiedHead,
+    project_scope,
+};
 
 const PDF_BYTES: u64 = 256 * 1024 * 1024;
 const BLOB_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const BLOB_BATCH_FILES: usize = 128;
 const BLOB_RECORD_HEADER: usize = 72;
+const EDIT_SOURCE_BYTES: usize = 128 * 1024;
+const EDIT_REQUEST_BYTES: usize = 512 * 1024;
 const QUIET: Duration = Duration::from_millis(600);
+const PREVIEW_QUIET: Duration = Duration::from_millis(35);
+const EDITOR_QUIET: Duration = Duration::from_millis(50);
 const CHECKPOINT_REFERENCE_MS: u64 = 8_000;
 const BACKGROUND_VERIFIERS: u32 = 2;
 
@@ -65,16 +77,19 @@ struct App {
     tokens: Mutex<HashMap<i64, Cancellation>>,
     previews: Arc<Semaphore>,
     page_renders: Arc<Semaphore>,
+    inspection_slot: Arc<Semaphore>,
     hosted_drafts: Mutex<hosted::DraftState>,
+    first_pass: Mutex<Option<hosted::OpeningPass>>,
     viewed_pages: Mutex<raster_cache::RasterCache>,
     raster_worker: Mutex<Option<(Sha256Digest, RasterWorker)>>,
     draft_documents: Mutex<HashMap<String, DraftDocument>>,
     draft_publishers: Arc<Semaphore>,
     pdf_search: search::Cache,
-    interactive: Semaphore,
+    interactive: Arc<Semaphore>,
     project_verifiers: Mutex<HashMap<String, Weak<Semaphore>>>,
     exports: Semaphore,
     uploads: Semaphore,
+    stream_uploads: Arc<Semaphore>,
     bursts: Mutex<HashMap<String, (Instant, i64)>>,
     notifications: tokio::sync::Notify,
 }
@@ -86,6 +101,19 @@ struct DraftDocument {
     snapshot: Sha256Digest,
     pages: usize,
     pdf: Artifact,
+}
+
+#[derive(Default)]
+struct PreviewPreparation {
+    snapshot: Option<(store::Lease, Snapshot)>,
+    render_first_pass: bool,
+    combined_argument: Option<String>,
+}
+
+struct BuildTiming {
+    admitted_at: Instant,
+    preview_at: Option<Instant>,
+    verify_at: Instant,
 }
 
 /// Version and toolchain of the local daemon.
@@ -317,7 +345,27 @@ fn serve_configured(
     let directory = PrivateDirectory::open(root).map_err(map_error)?;
     let jobs = directory.jobs().map_err(map_error)?;
     Runner::recover_jobs(&jobs)?;
-    let runner = Runner::prepare_in(profile, archive, runsc, cancellation, &jobs)?;
+    let prepare_runner = || Runner::prepare_in(profile, archive, runsc, cancellation, &jobs);
+    let open_store = || {
+        let started = Instant::now();
+        let result = Store::open(directory.root.clone()).map_err(map_error);
+        crate::timing::elapsed("service.open_store", started);
+        result
+    };
+    let (runner, store) = std::thread::scope(|scope| {
+        let Ok(store) = std::thread::Builder::new().spawn_scoped(scope, open_store) else {
+            return Ok((prepare_runner()?, open_store()?));
+        };
+        let runner = prepare_runner();
+        let store = store.join().map_err(|_| {
+            BuildError::new(
+                Stage::Runner,
+                ErrorCode::StorageError,
+                "store preparation worker failed",
+            )
+        })?;
+        Ok::<_, BuildError>((runner?, store?))
+    })?;
     crate::timing::elapsed("service.prepare", started);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -325,12 +373,20 @@ fn serve_configured(
         .build()
         .map_err(|error| map_error(error.into()))?;
     runtime
-        .block_on(run(runner, &directory, preview, features, cancellation))
+        .block_on(run(
+            runner,
+            store,
+            &directory,
+            preview,
+            features,
+            cancellation,
+        ))
         .map_err(map_error)
 }
 
 async fn run(
     runner: Runner,
+    store: Store,
     directory: &PrivateDirectory,
     preview: PreviewOptions,
     features: Features,
@@ -361,20 +417,25 @@ async fn run(
         parallel_checkpoint_warmup: features.live_checkpoints
             && std::thread::available_parallelism()
                 .is_ok_and(|cpus| cpus.get() >= preview.cpus as usize * 2),
-        store: Store::open(directory.root.clone())?,
+        store,
         tokens: Mutex::new(HashMap::new()),
         previews: Arc::new(Semaphore::new(1)),
         page_renders: Arc::new(Semaphore::new(1)),
+        inspection_slot: Arc::new(Semaphore::new(usize::from(
+            std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() >= 4),
+        ))),
         hosted_drafts: Mutex::default(),
+        first_pass: Mutex::default(),
         viewed_pages: Mutex::default(),
         raster_worker: Mutex::default(),
         draft_documents: Mutex::default(),
         draft_publishers: Arc::new(Semaphore::new(BACKGROUND_VERIFIERS as usize)),
         pdf_search: search::Cache::default(),
-        interactive: Semaphore::new(BACKGROUND_VERIFIERS as usize),
+        interactive: Arc::new(Semaphore::new(BACKGROUND_VERIFIERS as usize)),
         project_verifiers: Mutex::new(HashMap::new()),
         exports: Semaphore::new(1),
         uploads: Semaphore::new(2),
+        stream_uploads: Arc::new(Semaphore::new(2)),
         bursts: Mutex::new(HashMap::new()),
         notifications: tokio::sync::Notify::new(),
     });
@@ -391,7 +452,11 @@ async fn run(
         .route("/v1/projects/source", get(verified_source))
         .route("/v1/projects/focus", post(verified_focus))
         .route("/v1/projects/draft", post(hosted::request))
-        .route("/v1/blobs/{digest}", put(upload))
+        .route(
+            "/v1/projects/edit",
+            post(submit_edit).layer(DefaultBodyLimit::max(EDIT_REQUEST_BYTES)),
+        )
+        .route("/v1/blobs/{digest}", put(upload).head(confirm_blob))
         .route("/v1/blobs/batch", post(upload_batch))
         .route(
             "/v1/snapshots",
@@ -439,7 +504,22 @@ async fn run(
     }
     crate::timing::elapsed("service.bind", started);
     eprintln!("hlatex is listening at {}", socket.display());
-    axum::serve(
+    let maintenance = state.store.has_background_checkpoint().then(|| {
+        let state = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(state) = state.upgrade() else {
+                    break;
+                };
+                // Automatic checkpointing remains as a fallback if maintenance cannot proceed.
+                let _ = tokio::task::block_in_place(|| state.store.checkpoint_wal());
+            }
+        })
+    });
+    let served = axum::serve(
         OwnerListener {
             listener,
             uid: directory.uid,
@@ -447,7 +527,12 @@ async fn run(
         router,
     )
     .with_graceful_shutdown(shutdown)
-    .await?;
+    .await;
+    if let Some(maintenance) = maintenance {
+        maintenance.abort();
+        let _ = maintenance.await;
+    }
+    served?;
     // A worker still completing teardown keeps the locked runtime alive.
     let _previews = state.previews.acquire().await;
     let _interactive = state.interactive.acquire_many(BACKGROUND_VERIFIERS).await;
@@ -893,25 +978,50 @@ fn raster_document_page<Pdf: AsRef<[u8]>>(
 ) -> ApiResult<RenderedPage> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let render = |worker: &mut RasterWorker| worker.page(page, deadline, token);
+    let check_budget = || {
+        token
+            .check()
+            .map_err(|error| ApiError::internal(error.message))?;
+        if Instant::now() >= deadline {
+            return Err(ApiError::internal("page raster deadline reached"));
+        }
+        Ok(())
+    };
     let mut resident = app
         .raster_worker
         .lock()
         .map_err(|_| ApiError::internal("page renderer is unavailable"))?;
-    if let Some((cached, worker)) = resident.as_mut()
+    check_budget()?;
+    let declined = if let Some((cached, worker)) = resident.as_mut()
         && *cached == digest
         && !worker.expired()
-        && let Ok(page) = render(worker)
     {
-        return Ok(page);
-    }
-    resident.take();
+        match render(worker) {
+            Ok(Some(page)) => return Ok(page),
+            // A well-formed decline leaves the worker ready for another page.
+            Ok(None) => true,
+            Err(_) => {
+                resident.take();
+                false
+            }
+        }
+    } else {
+        resident.take();
+        false
+    };
+    check_budget()?;
     let pdf = load()?;
-    if let Ok(mut worker) = app.runner.raster_worker(pdf.as_ref())
+    check_budget()?;
+    if !declined
+        && let Ok(mut worker) = app.runner.raster_worker(pdf.as_ref())
         && let Ok(page) = render(&mut worker)
     {
         *resident = Some((digest, worker));
-        return Ok(page);
+        if let Some(page) = page {
+            return Ok(page);
+        }
     }
+    drop(resident);
     app.runner
         .raster_page_number(pdf.as_ref(), page, deadline, token)
         .map_err(|error| ApiError::internal(error.message))
@@ -1064,32 +1174,106 @@ async fn upload(
 ) -> ApiResult<StatusCode> {
     let project = project(&headers)?;
     let digest = digest(&value)?;
+    let size = body.size_hint();
+    if size.lower() > LIMITS.source_bytes {
+        return Err(blob_too_large());
+    }
+    if size
+        .upper()
+        .is_none_or(|bytes| bytes > BLOB_BATCH_BYTES as u64)
+    {
+        let permit = app
+            .stream_uploads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::busy("streamed blob upload admission is full"))?;
+        return receive_blob(app, project, digest, body, permit).await;
+    }
     let _permit = app
         .uploads
         .try_acquire()
         .map_err(|_| ApiError::busy("blob upload admission is full"))?;
-    let data = tokio::time::timeout(
-        Duration::from_secs(30),
-        to_bytes(body, LIMITS.source_bytes as usize),
-    )
-    .await
-    .map_err(|_| ApiError::bad("blob upload timed out"))?
-    .map_err(|_| {
-        ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "blob exceeds source byte limit".into(),
-        )
-    })?;
-    if Sha256Digest::of(&data) != digest {
-        return Err(ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "blob digest mismatch".into(),
-        ));
+    let data = tokio::time::timeout(Duration::from_secs(30), to_bytes(body, BLOB_BATCH_BYTES))
+        .await
+        .map_err(|_| ApiError::bad("blob upload timed out"))?
+        .map_err(|_| blob_too_large())?;
+    tokio::task::block_in_place(|| app.store.save_blob(&project, digest, &data))?;
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+struct BlobSize {
+    bytes: u64,
+}
+
+async fn confirm_blob(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(value): Path<String>,
+    Query(size): Query<BlobSize>,
+) -> ApiResult<StatusCode> {
+    let project = project(&headers)?;
+    let digest = digest(&value)?;
+    if size.bytes > LIMITS.source_bytes {
+        return Err(blob_too_large());
     }
-    tokio::task::block_in_place(|| {
-        app.store.save_object(&project, digest, &data)?;
-        app.store.allow_blob(&project, digest, data.len())
-    })?;
+    let _permit = app
+        .stream_uploads
+        .try_acquire()
+        .map_err(|_| ApiError::busy("streamed blob upload admission is full"))?;
+    let exists = tokio::task::block_in_place(|| app.store.has_blob(&project, digest, size.bytes))?;
+    Ok(if exists {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+fn blob_too_large() -> ApiError {
+    ApiError(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "blob exceeds source byte limit".into(),
+    )
+}
+
+fn blob_digest_mismatch() -> ApiError {
+    ApiError(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "blob digest mismatch".into(),
+    )
+}
+
+async fn receive_blob(
+    app: AppState,
+    project: String,
+    digest: Sha256Digest,
+    mut body: Body,
+    permit: OwnedSemaphorePermit,
+) -> ApiResult<StatusCode> {
+    // Backpressure bounds the pending writes, even for an upload without a Content-Length.
+    let (send, receive) = mpsc::channel(8);
+    let writer = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app.store.receive_blob(&project, digest, receive)
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| ApiError::bad("blob upload was interrupted"))?;
+            if let Ok(data) = frame.into_data()
+                && send.send(store::UploadPart::Data(data)).await.is_err()
+            {
+                return Ok(());
+            }
+        }
+        let _ = send.send(store::UploadPart::Complete).await;
+        Ok::<_, ApiError>(())
+    })
+    .await
+    .map_err(|_| ApiError::bad("blob upload timed out"))??;
+    drop(send);
+    writer
+        .await
+        .map_err(|_| ApiError::internal("blob writer stopped unexpectedly"))??;
     Ok(StatusCode::CREATED)
 }
 
@@ -1176,23 +1360,239 @@ async fn submit(
     Json(request): Json<Request>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let project = project(&headers)?;
-    if request.revision < 1 || request.request_id.is_empty() || request.request_id.len() > 128 {
+    if request.revision < 1 || !valid_request_id(&request.request_id) {
         return Err(ApiError::bad("invalid revision or request id"));
     }
     if request.verify_only && request.intent != Intent::Interactive {
         return Err(ApiError::bad("verify_only requires an interactive build"));
     }
-    if let Some(focus) = &request.focus
-        && (!portable_relative(&focus.path) || focus.line == 0 || focus.column == 0)
+    if request
+        .focus
+        .as_ref()
+        .is_some_and(|focus| !valid_focus(focus))
     {
         return Err(ApiError::bad("invalid one-based source focus"));
     }
-    let token = Cancellation::default();
     let mut tokens = app
         .tokens
         .lock()
         .map_err(|_| ApiError::internal("cancellation registry failed"))?;
     let accepted = app.store.enqueue(&project, &request)?;
+    register_build(&app, project, request, &accepted, &mut tokens, None)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"build":accepted.id,"event_cursor":0,"created":accepted.created})),
+    ))
+}
+
+fn valid_focus(focus: &Anchor) -> bool {
+    portable_relative(&focus.path) && focus.line != 0 && focus.column != 0
+}
+
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty() && request_id.len() <= 128
+}
+
+fn edit_too_large() -> ApiError {
+    ApiError(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "edit requires separate source upload".into(),
+    )
+}
+
+async fn submit_edit(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(edit): Json<EditUpdate>,
+) -> ApiResult<(StatusCode, Json<EditReceipt>)> {
+    let received_at = Instant::now();
+    let project = project(&headers)?;
+    if !valid_request_id(&edit.request_id) || edit.update.parent.is_none_or(|parent| parent < 1) {
+        return Err(ApiError::bad("invalid edit parent or request id"));
+    }
+    if !valid_focus(&edit.focus) {
+        return Err(ApiError::bad("invalid one-based source focus"));
+    }
+    let _permit = app
+        .uploads
+        .try_acquire()
+        .map_err(|_| ApiError::busy("edit admission is full"))?;
+    tokio::task::block_in_place(|| {
+        let mut tokens = app
+            .tokens
+            .lock()
+            .map_err(|_| ApiError::internal("cancellation registry failed"))?;
+        let render_first_pass = !edit.verify_only;
+        let cold_preview = render_first_pass
+            && app.combined_preview_renderer
+            && app.previews.available_permits() != 0
+            && !app
+                .checkpoints
+                .as_ref()
+                .is_some_and(|pool| pool.warm_for(&project, &edit.focus.path))
+            && app
+                .bursts
+                .lock()
+                .is_ok_and(|bursts| !bursts.contains_key(&project));
+        // A focused verification with both permits can become running in the
+        // same durable commit that records its source and accepted event.
+        let permits = if app.runner.profile().expanded() && (!render_first_pass || cold_preview) {
+            project_verifier(&app, &project)
+                .and_then(|gate| gate.try_acquire_owned().ok())
+                .and_then(|project| {
+                    Some((project, app.interactive.clone().try_acquire_owned().ok()?))
+                })
+        } else {
+            None
+        };
+        let token = Cancellation::default();
+        let mut early = None;
+        let admission = app.store.edit(
+            &project,
+            edit,
+            app.runner.profile(),
+            permits.is_some(),
+            |id, lease, snapshot| {
+                if !app.combined_preview_renderer {
+                    return false;
+                }
+                let focus = lease.request.focus.as_ref();
+                if render_first_pass {
+                    let Ok(_preview) = app.previews.try_acquire() else {
+                        return false;
+                    };
+                    // A standalone chapter can have its own draft or resident worker.
+                    if focus
+                        .and_then(|focus| snapshot.file(&focus.path))
+                        .is_some_and(chapter::single_chapter)
+                    {
+                        return false;
+                    }
+                }
+                let Ok(argument) = sync_anchor(&snapshot, focus) else {
+                    return false;
+                };
+                let app = app.clone();
+                let project = project.clone();
+                let prepared = PreviewPreparation {
+                    snapshot: Some((lease.clone(), snapshot)),
+                    render_first_pass,
+                    combined_argument: Some(argument),
+                };
+                let token = token.clone();
+                let (ready, gate) = watch::channel(false);
+                let task = tokio::task::spawn_blocking(move || {
+                    if render_first_pass {
+                        // Keep the normal coalescing window even while admission is committing.
+                        tokio::runtime::Handle::current()
+                            .block_on(wait_for_edit_quiet(received_at + PREVIEW_QUIET, &token));
+                    }
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
+                    crate::timing::elapsed(
+                        if render_first_pass {
+                            "verification.focused_admission_overlap"
+                        } else {
+                            "verification.admission_overlap"
+                        },
+                        received_at,
+                    );
+                    execute(&app, &project, id, &token, prepared, None, &mut Some(gate))
+                });
+                early = Some((ready, task));
+                true
+            },
+        );
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                // The worker has no publishing authority until the edit is
+                // durable. Keep its permits until the cancelled sandbox exits.
+                if let Some((ready, task)) = early {
+                    token.cancel();
+                    drop(ready);
+                    tokio::spawn(async move {
+                        let _permits = permits;
+                        let _ = task.await;
+                    });
+                }
+                return Err(error);
+            }
+        };
+        let id = admission.accepted.id;
+        if let (Some(permits), Some(lease)) = (permits, admission.started) {
+            let token = register_cancellation(&admission.accepted, &mut tokens, token);
+            let app = app.clone();
+            let accepted_at = Instant::now();
+            tokio::spawn(async move {
+                if let Some((ready, task)) = early {
+                    if render_first_pass {
+                        // Give a superseding edit the normal post-commit cancellation grace.
+                        wait_for_edit_quiet(accepted_at + (EDITOR_QUIET - PREVIEW_QUIET), &token)
+                            .await;
+                    }
+                    if !token.is_cancelled() {
+                        let _ = ready.send(true);
+                    }
+                    drop(ready);
+                    crate::timing::elapsed("verification.queue", accepted_at);
+                    let result = task.await.unwrap_or_else(|_| {
+                        Err(ApiError::internal(
+                            "verification worker stopped unexpectedly",
+                        ))
+                    });
+                    if let Err(failure) = result {
+                        report_worker_failure(&app, &project, id, failure);
+                    }
+                } else {
+                    execute_job(
+                        &app,
+                        &project,
+                        id,
+                        &token,
+                        accepted_at,
+                        PreviewPreparation::default(),
+                        Some(lease),
+                    )
+                    .await;
+                }
+                drop(permits);
+                release_request(&app, &project, id, &token);
+            });
+        } else {
+            register_build(
+                &app,
+                project,
+                admission.request,
+                &admission.accepted,
+                &mut tokens,
+                Some(received_at),
+            )?;
+        }
+        app.notifications.notify_waiters();
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(EditReceipt {
+                revision: admission.revision,
+                build: id,
+            }),
+        ))
+    })
+}
+
+async fn wait_for_edit_quiet(until: Instant, token: &Cancellation) {
+    tokio::select! {
+        _ = tokio::time::sleep_until(until.into()) => {},
+        _ = token.cancelled() => {},
+    }
+}
+
+fn register_cancellation(
+    accepted: &Accepted,
+    tokens: &mut HashMap<i64, Cancellation>,
+    token: Cancellation,
+) -> Cancellation {
     for id in &accepted.revoked {
         if let Some(token) = tokens.remove(id) {
             token.cancel();
@@ -1200,7 +1600,26 @@ async fn submit(
     }
     if accepted.created {
         tokens.insert(accepted.id, token.clone());
-        let accepted_at = Instant::now();
+    }
+    token
+}
+
+fn register_build(
+    app: &AppState,
+    project: String,
+    request: Request,
+    accepted: &Accepted,
+    tokens: &mut HashMap<i64, Cancellation>,
+    received_at: Option<Instant>,
+) -> ApiResult<()> {
+    let token = register_cancellation(accepted, tokens, Cancellation::default());
+    if accepted.created {
+        let admitted_at = Instant::now();
+        // Count time spent admitting a focused edit toward coalescing. Keep
+        // 15 ms after a slow commit so a superseded watch can cancel first.
+        let quiet_since = received_at.map_or(admitted_at, |received| {
+            received.max(admitted_at - PREVIEW_QUIET)
+        });
         let preview_at = if request.intent == Intent::Interactive && !request.verify_only {
             let mut bursts = app
                 .bursts
@@ -1208,7 +1627,7 @@ async fn submit(
                 .map_err(|_| ApiError::internal("preview queue failed"))?;
             let (started, latest) = bursts
                 .entry(project.clone())
-                .or_insert((accepted_at, accepted.id));
+                .or_insert((quiet_since, accepted.id));
             *latest = accepted.id;
             Some(
                 if app.checkpoints.as_ref().is_some_and(|pool| {
@@ -1216,14 +1635,20 @@ async fn submit(
                         request.chapter_preview && pool.warm_for(&project, &focus.path)
                     })
                 }) {
-                    accepted_at
+                    admitted_at
                 } else {
-                    (accepted_at + Duration::from_millis(35))
-                        .min(*started + Duration::from_millis(90))
+                    (quiet_since + PREVIEW_QUIET).min(*started + Duration::from_millis(90))
                 },
             )
         } else {
             None
+        };
+        let quiet = if request.verify_only && request.chapter_preview && request.focus.is_some() {
+            Duration::ZERO
+        } else if request.chapter_preview {
+            EDITOR_QUIET
+        } else {
+            QUIET
         };
         tokio::spawn(schedule(
             app.clone(),
@@ -1231,14 +1656,25 @@ async fn submit(
             accepted.id,
             request.intent,
             token,
-            accepted_at,
-            preview_at,
+            BuildTiming {
+                admitted_at,
+                preview_at,
+                verify_at: quiet_since + quiet,
+            },
         ));
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"build":accepted.id,"event_cursor":0,"created":accepted.created})),
-    ))
+    Ok(())
+}
+
+fn project_verifier(app: &App, project: &str) -> Option<Arc<Semaphore>> {
+    let mut gates = app.project_verifiers.lock().ok()?;
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(project).and_then(Weak::upgrade) {
+        return Some(gate);
+    }
+    let gate = Arc::new(Semaphore::new(1));
+    gates.insert(project.to_owned(), Arc::downgrade(&gate));
+    Some(gate)
 }
 
 async fn schedule(
@@ -1247,9 +1683,9 @@ async fn schedule(
     id: i64,
     intent: Intent,
     token: Cancellation,
-    accepted_at: Instant,
-    preview_at: Option<Instant>,
+    timing: BuildTiming,
 ) {
+    let mut prepared = PreviewPreparation::default();
     if intent == Intent::Interactive {
         if !token.is_cancelled() {
             if !app.runner.profile().expanded() {
@@ -1272,7 +1708,7 @@ async fn schedule(
                     return;
                 }
             }
-            if let Some(preview_at) = preview_at {
+            if let Some(preview_at) = timing.preview_at {
                 let wait = async {
                     tokio::time::sleep_until(preview_at.into()).await;
                     app.previews.acquire().await.ok()
@@ -1288,36 +1724,39 @@ async fn schedule(
                     let worker = app.clone();
                     let scope = project.clone();
                     let preview_token = token.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
                         preview(&worker, &scope, id, &preview_token)
                     })
-                    .await;
+                    .await
+                    {
+                        prepared = result;
+                    }
                 }
             }
         }
+        // When the clean pass also provides the preview, its preparation has
+        // already waited for the preview batch. Keep the minimum post-admission
+        // grace period for edits whose store commit used up that wait.
+        let verify_at = if prepared.render_first_pass {
+            timing
+                .verify_at
+                .min(timing.admitted_at + (EDITOR_QUIET - PREVIEW_QUIET))
+        } else {
+            timing.verify_at
+        };
         tokio::select! {
-            _ = tokio::time::sleep_until((accepted_at + QUIET).into()) => {},
+            _ = tokio::time::sleep_until(verify_at.into()) => {},
             _ = token.cancelled() => {},
         }
     }
     let wait = async {
         let project_permit = if intent == Intent::Interactive {
-            let gate = {
-                let mut gates = app.project_verifiers.lock().ok()?;
-                gates.retain(|_, gate| gate.strong_count() != 0);
-                if let Some(gate) = gates.get(&project).and_then(Weak::upgrade) {
-                    gate
-                } else {
-                    let gate = Arc::new(Semaphore::new(1));
-                    gates.insert(project.clone(), Arc::downgrade(&gate));
-                    gate
-                }
-            };
+            let gate = project_verifier(&app, &project)?;
             Some(gate.acquire_owned().await.ok()?)
         } else {
             None
         };
-        let queue = if intent == Intent::Interactive {
+        let queue: &Semaphore = if intent == Intent::Interactive {
             &app.interactive
         } else {
             &app.exports
@@ -1328,30 +1767,117 @@ async fn schedule(
         permit = wait => permit,
         _ = token.cancelled() => None,
     };
-    if let Some(_permit) = permit
-        && !token.is_cancelled()
-    {
-        let worker = app.clone();
-        let scope = project.clone();
-        let worker_token = token.clone();
-        let result =
-            tokio::task::spawn_blocking(move || execute(&worker, &scope, id, &worker_token)).await;
-        if let Err(failure) =
-            result.unwrap_or_else(|_| Err(ApiError::internal("worker stopped unexpectedly")))
-        {
-            let _ = app.store.fail(
-                &project,
-                id,
-                json!({"code":"WORKER_FAILED","message":failure.1}),
-            );
-        }
+    if let Some(_permit) = permit {
+        execute_job(
+            &app,
+            &project,
+            id,
+            &token,
+            timing.admitted_at,
+            prepared,
+            None,
+        )
+        .await;
     } else {
         let _ = app.store.cancel(&project, id);
     }
     release_request(&app, &project, id, &token);
 }
 
+async fn execute_job(
+    app: &AppState,
+    project: &str,
+    id: i64,
+    token: &Cancellation,
+    accepted_at: Instant,
+    prepared: PreviewPreparation,
+    lease: Option<store::Lease>,
+) {
+    if !token.is_cancelled() {
+        crate::timing::elapsed("verification.queue", accepted_at);
+        let (start, mut gate) = if lease.is_none()
+            && prepared.render_first_pass
+            && app.combined_preview_renderer
+            && app.runner.profile().expanded()
+            && let Some((prepared_lease, _)) = &prepared.snapshot
+            && prepared_lease.request.focus.is_some()
+        {
+            // The snapshot is already durable. Run pure verification while the
+            // start event commits, and gate all publication on that commit.
+            let request = prepared_lease.request.clone();
+            let worker = app.clone();
+            let scope = project.to_owned();
+            let worker_token = token.clone();
+            let (ready, gate) = watch::channel(false);
+            let start = tokio::task::spawn_blocking(move || {
+                let result = worker.store.start_prepared(&scope, id, &request);
+                if matches!(result, Ok(true)) {
+                    let _ = ready.send(true);
+                } else {
+                    worker_token.cancel();
+                }
+                result
+            });
+            (Some(start), Some(gate))
+        } else {
+            (None, None)
+        };
+        let worker = app.clone();
+        let scope = project.to_owned();
+        let worker_token = token.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            execute(
+                &worker,
+                &scope,
+                id,
+                &worker_token,
+                prepared,
+                lease,
+                &mut gate,
+            )
+        });
+        let start = if let Some(start) = start {
+            start
+                .await
+                .unwrap_or_else(|_| {
+                    token.cancel();
+                    Err(ApiError::internal(
+                        "verification start worker stopped unexpectedly",
+                    ))
+                })
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let result = result
+            .await
+            .unwrap_or_else(|_| Err(ApiError::internal("worker stopped unexpectedly")));
+        if let Err(failure) = start.and(result) {
+            report_worker_failure(app, project, id, failure);
+        }
+    } else {
+        let _ = app.store.cancel(project, id);
+    }
+}
+
+fn may_publish(gate: &mut Option<watch::Receiver<bool>>) -> bool {
+    gate.as_mut().is_none_or(|gate| {
+        tokio::runtime::Handle::current()
+            .block_on(gate.wait_for(|ready| *ready))
+            .is_ok()
+    })
+}
+
+fn report_worker_failure(app: &App, project: &str, id: i64, failure: ApiError) {
+    let _ = app.store.fail(
+        project,
+        id,
+        json!({"code":"WORKER_FAILED","message":failure.1}),
+    );
+}
+
 fn release_request(app: &App, project: &str, id: i64, token: &Cancellation) {
+    app.notifications.notify_waiters();
     let _ = app.store.record_usage(id, token.usage());
     if let Ok(mut tokens) = app.tokens.lock() {
         tokens.remove(&id);
@@ -1373,17 +1899,40 @@ fn remove_burst(app: &App, project: &str, id: i64) {
     }
 }
 
-fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiResult<()> {
-    let Some(lease) = app.store.start(project, id)? else {
-        return Ok(());
+fn execute(
+    app: &AppState,
+    project: &str,
+    id: i64,
+    token: &Cancellation,
+    prepared: PreviewPreparation,
+    lease: Option<store::Lease>,
+    gate: &mut Option<watch::Receiver<bool>>,
+) -> ApiResult<()> {
+    let (lease, snapshot) = if let Some((lease, snapshot)) = prepared.snapshot {
+        if gate.is_none() && !app.store.start_prepared(project, id, &lease.request)? {
+            return Ok(());
+        }
+        (lease, snapshot)
+    } else {
+        let lease = match lease {
+            Some(lease) => lease,
+            None => match app.store.start(project, id)? {
+                Some(lease) => lease,
+                None => return Ok(()),
+            },
+        };
+        let snapshot = load(app, project, &lease)?;
+        (lease, snapshot)
     };
-    let snapshot = load(app, project, &lease)?;
-    let key = exact_key(&snapshot);
+    let first_pass_preview = prepared.render_first_pass;
     let cacheable = !app.runner.profile().expanded() && deterministic_fixture(&lease.manifest);
     if cacheable
         && !lease.request.rebuild
-        && let Some(previous) = app.store.replay(project, key)?
+        && let Some(previous) = app.store.replay(project, exact_key(&snapshot))?
     {
+        if !may_publish(gate) {
+            return Ok(());
+        }
         let final_page = if lease.request.intent == Intent::Interactive {
             match app
                 .store
@@ -1399,7 +1948,12 @@ fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
                         previous.synctex_sha256,
                         32 * 1024 * 1024,
                     )?;
-                    render_final(app, project, id, &lease, &snapshot, (&pdf, &map), token)?
+                    let page =
+                        render_final(app, project, id, &lease, &snapshot, (&pdf, &map), token)?;
+                    if let Some(page) = &page {
+                        app.store.save_object(project, page.sha256, &page.png)?;
+                    }
+                    page
                 }
             }
         } else {
@@ -1415,9 +1969,39 @@ fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
         )?;
         return Ok(());
     }
-    let first_pass = |pdf: &Artifact| {
+    let focus = lease.request.focus.as_ref();
+    let verified_argument = (lease.request.intent == Intent::Interactive
+        && app.combined_preview_renderer)
+        .then(|| {
+            prepared
+                .combined_argument
+                .or_else(|| sync_anchor(&snapshot, focus).ok())
+        })
+        .flatten();
+    let verified_preview = verified_argument.as_deref().map(|anchor| (anchor, focus));
+    let opening_pass = if lease.request.intent == Intent::Interactive
+        && lease.request.verify_only
+        && !lease.request.rebuild
+        && focus.is_none()
+    {
+        hosted::take_opening_pass(app, lease.request.snapshot)
+    } else {
+        None
+    };
+    let first_page_visible = opening_pass.is_some();
+    let render_first_pass = verified_preview.filter(|_| first_pass_preview || first_page_visible);
+    let (second, prestart_aux, prior_bibliography) =
+        plan_second_pass(app, project, &lease, &snapshot, first_pass_preview);
+    let overlap_inspection = !lease.request.rebuild
+        && (lease.request.verify_only
+            || second.is_some()
+            || (render_first_pass.is_some() && focus.is_some()));
+    let verified_waiting =
+        (first_pass_preview && gate.is_some()).then(|| Arc::new(AtomicBool::new(false)));
+    let first_pass = |pdf: &Artifact, synctex: &Artifact, rendered: Option<RenderedPage>| {
         if lease.request.intent == Intent::Interactive
             && lease.request.chapter_preview
+            && (first_pass_preview || lease.request.focus.is_none())
             && let Ok(permit) = app.draft_publishers.clone().try_acquire_owned()
         {
             let app = app.clone();
@@ -1425,40 +2009,137 @@ fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
             let lease = lease.clone();
             let token = token.clone();
             let pdf = pdf.clone();
+            let mut gate = gate.clone();
+            let delayed = verified_waiting
+                .as_ref()
+                .filter(|_| gate.as_ref().is_some_and(|gate| !*gate.borrow()))
+                .cloned();
+            let draft = match rendered {
+                Some(page) if first_page_visible => Some(DraftRaster::Visible(page)),
+                Some(page) => Some(DraftRaster::Rendered(page)),
+                None if first_pass_preview => {
+                    Some(DraftRaster::RenderPdf(snapshot.clone(), synctex.clone()))
+                }
+                None => None,
+            };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let _ = publish_document_draft(&app, &project, id, &lease, &token, pdf);
+                if may_publish(&mut gate)
+                    && !delayed.is_some_and(|ready| ready.load(Ordering::Acquire))
+                {
+                    let _ = publish_document_draft(&app, &project, id, &lease, &token, pdf, draft);
+                }
             });
         }
     };
-    match converge_observed(&app.runner, &snapshot, token, first_pass) {
+    let mut result = converge_observed(
+        &app.runner,
+        &snapshot,
+        token,
+        BuildPreview {
+            first: render_first_pass,
+            verified: verified_preview,
+            opening: opening_pass,
+            second,
+            prestart_aux,
+            prior_bibliography: prior_bibliography.as_deref(),
+            inspect_in_pass: first_pass_preview && focus.is_some(),
+            prefer_verified_raster: first_pass_preview,
+            inspection_slot: overlap_inspection.then_some(&app.inspection_slot),
+            helper_slot: (app.inspection_slot.available_permits() != 0).then_some(&app.interactive),
+        },
+        first_pass,
+    );
+    if let Some(waiting) = verified_waiting
+        && result
+            .as_ref()
+            .is_ok_and(|candidate| candidate.verified_page.is_some())
+    {
+        // After a slow admission, an already-complete frame can publish
+        // without first writing a draft for the same revision.
+        waiting.store(true, Ordering::Release);
+    }
+    if !may_publish(gate) {
+        return Ok(());
+    }
+    if let Ok(candidate) = &mut result
+        && lease.request.intent == Intent::Interactive
+        && candidate.verified_page.is_none()
+        && (verified_preview.is_none() || first_pass_preview)
+    {
+        candidate.verified_page = render_final(
+            app,
+            project,
+            id,
+            &lease,
+            &snapshot,
+            (candidate.pdf.bytes(), candidate.synctex.bytes()),
+            token,
+        )?;
+    }
+    let reuse = if cacheable {
+        Reuse::Record
+    } else {
+        Reuse::Clean
+    };
+    commit_candidate(app, project, id, &lease, token, result, reuse)
+}
+
+fn plan_second_pass(
+    app: &App,
+    project: &str,
+    lease: &store::Lease,
+    snapshot: &Snapshot,
+    first_pass_preview: bool,
+) -> (Option<PredictedPass>, bool, Option<Vec<u8>>) {
+    if (lease.request.verify_only || first_pass_preview)
+        && lease.request.intent == Intent::Interactive
+        && !lease.request.rebuild
+        && lease.request.focus.is_some()
+        && lease.manifest.source_bytes <= 64 * 1024 * 1024
+        && app.inspection_slot.available_permits() > 0
+        && let Ok(permit) = app.interactive.clone().try_acquire_owned()
+    {
+        match verification_feedback(app, project, lease, snapshot)
+            .ok()
+            .flatten()
+        {
+            Some(VerificationFeedback::Prior(seed, raster)) => {
+                return (
+                    Some(PredictedPass {
+                        seed,
+                        permit,
+                        raster,
+                    }),
+                    false,
+                    None,
+                );
+            }
+            Some(VerificationFeedback::SmallRootAux) => return (None, true, None),
+            Some(VerificationFeedback::Bibliography(bytes)) => return (None, false, Some(bytes)),
+            None => {}
+        }
+    }
+    (None, false, None)
+}
+
+fn commit_candidate(
+    app: &App,
+    project: &str,
+    id: i64,
+    lease: &store::Lease,
+    token: &Cancellation,
+    result: Result<Candidate, BuildError>,
+    reuse: Reuse,
+) -> ApiResult<()> {
+    match result {
         Ok(candidate) => {
-            app.store.retain(project, &candidate)?;
-            let final_page = if lease.request.intent == Intent::Interactive {
-                render_final(
-                    app,
-                    project,
-                    id,
-                    &lease,
-                    &snapshot,
-                    (candidate.pdf.bytes(), candidate.synctex.bytes()),
-                    token,
-                )?
-            } else {
-                None
-            };
-            app.store.commit(
-                project,
-                id,
-                &lease,
-                &candidate.manifest,
-                if cacheable {
-                    Reuse::Record
-                } else {
-                    Reuse::Clean
-                },
-                final_page.as_ref(),
-            )?;
+            if token.is_cancelled() {
+                app.store.cancel(project, id)?;
+                return Ok(());
+            }
+            app.store
+                .publish(project, id, lease, &candidate, reuse, token.usage())?;
         }
         Err(error) if error.code == ErrorCode::Cancelled => {
             app.store.cancel(project, id)?;
@@ -1468,6 +2149,12 @@ fn execute(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
     Ok(())
 }
 
+enum DraftRaster {
+    Rendered(RenderedPage),
+    Visible(RenderedPage),
+    RenderPdf(Snapshot, Artifact),
+}
+
 fn publish_document_draft(
     app: &App,
     project: &str,
@@ -1475,8 +2162,39 @@ fn publish_document_draft(
     lease: &store::Lease,
     token: &Cancellation,
     pdf: Artifact,
+    draft: Option<DraftRaster>,
 ) -> ApiResult<()> {
+    if token.is_cancelled() {
+        return Ok(());
+    }
     let convert = |error: BuildError| ApiError::internal(error.message);
+    let rendered = match draft {
+        Some(DraftRaster::Visible(page)) => Some((page, true)),
+        Some(DraftRaster::Rendered(page)) => Some((page, false)),
+        Some(DraftRaster::RenderPdf(snapshot, synctex)) => Some((
+            app.runner
+                .render_until(
+                    &snapshot,
+                    pdf.bytes(),
+                    synctex.bytes(),
+                    lease.request.focus.as_ref(),
+                    Instant::now() + Duration::from_secs(3),
+                    token,
+                )
+                .map_err(convert)?,
+            false,
+        )),
+        None => None,
+    };
+    if let Some((page, false)) = &rendered {
+        if !app.store.page(project, id, lease, page, None)? {
+            return Ok(());
+        }
+        app.notifications.notify_waiters();
+        if lease.request.focus.is_some() {
+            return Ok(());
+        }
+    }
     let pages = app
         .runner
         .inspect_pdf(pdf.bytes(), Instant::now() + Duration::from_secs(5), token)
@@ -1485,15 +2203,27 @@ fn publish_document_draft(
     if pages < 2 || token.is_cancelled() {
         return Ok(());
     }
-    let page = raster_document_page(app, pdf.sha256, 1, || Ok(&pdf), token)?;
-    app.store.save_object(project, page.sha256, &page.png)?;
+    let page = match rendered {
+        Some((page, already_visible)) if page.physical_page <= pages => {
+            if already_visible {
+                app.store.save_object(project, page.sha256, &page.png)?;
+            }
+            page
+        }
+        Some(_) => return Ok(()),
+        None => {
+            let page = raster_document_page(app, pdf.sha256, 1, || Ok(&pdf), token)?;
+            app.store.save_object(project, page.sha256, &page.png)?;
+            page
+        }
+    };
     let mut drafts = app
         .draft_documents
         .lock()
         .map_err(|_| ApiError::internal("draft document cache is unavailable"))?;
     if app
         .store
-        .page(project, id, lease, &page, None, Some(pages))?
+        .commit_page(project, id, lease, &page, None, Some(pages))?
     {
         drafts.insert(
             project.to_owned(),
@@ -1519,6 +2249,7 @@ fn render_final(
     files: (&[u8], &[u8]),
     token: &Cancellation,
 ) -> ApiResult<Option<crate::runner::RenderedPage>> {
+    let started = Instant::now();
     let render = if let Some(focus) = &lease.request.focus {
         app.runner.render_until(
             snapshot,
@@ -1532,11 +2263,9 @@ fn render_final(
         raster_document_page(app, Sha256Digest::of(files.0), 1, || Ok(files.0), token)
             .map_err(|error| BuildError::new(Stage::Pdf, ErrorCode::InvalidPdf, error.1))
     };
+    crate::timing::elapsed("preview.verified_raster", started);
     match render {
-        Ok(page) => {
-            app.store.save_object(project, page.sha256, &page.png)?;
-            Ok(Some(page))
-        }
+        Ok(page) => Ok(Some(page)),
         Err(error) => {
             app.store.preview_miss(project, id, lease, &error)?;
             Ok(None)
@@ -1545,12 +2274,14 @@ fn render_final(
 }
 
 fn load(app: &App, project: &str, lease: &store::Lease) -> ApiResult<Snapshot> {
-    Snapshot::from_manifest(
+    let started = Instant::now();
+    let result = Snapshot::from_manifest(
         lease.manifest.clone(),
         app.runner.profile(),
         |digest, size| app.store.load_snapshot_file(project, digest, size),
-    )
-    .map_err(|error| ApiError::internal(error.to_string()))
+    );
+    crate::timing::elapsed("snapshot.load", started);
+    result.map_err(|error| ApiError::internal(error.to_string()))
 }
 
 fn page_replay(app: &App, project: &str, id: i64) -> ApiResult<bool> {
@@ -1578,12 +2309,15 @@ fn page_replay(app: &App, project: &str, id: i64) -> ApiResult<bool> {
     Ok(true)
 }
 
-fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiResult<()> {
+fn preview(
+    app: &AppState,
+    project: &str,
+    id: i64,
+    token: &Cancellation,
+) -> ApiResult<PreviewPreparation> {
     let Some(lease) = app.store.peek(project, id)? else {
-        return Ok(());
+        return Ok(PreviewPreparation::default());
     };
-    app.store.preview_started(project, id, &lease)?;
-    app.notifications.notify_waiters();
     let focus = lease.request.focus.as_ref();
     let chapter_focus = focus.filter(|_| {
         lease.request.chapter_preview
@@ -1595,6 +2329,8 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
         && pool.warm_for(project, &anchor.path)
         && let Some(source) = checkpoint_source(app, project, &lease.manifest, &anchor.path)
     {
+        app.store.preview_started(project, id, &lease)?;
+        app.notifications.notify_waiters();
         let seed = preview_seed(app, project, &lease, true)?;
         if let Some(page) = pool.view(
             project,
@@ -1604,8 +2340,7 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
             seed.as_ref().map(|(_, state)| state),
             token,
         ) {
-            publish_preview(
-                app,
+            app.store.page(
                 project,
                 id,
                 &lease,
@@ -1613,15 +2348,35 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
                 seed.as_ref().map(|(prior, _)| prior.snapshot_sha256),
             )?;
             app.notifications.notify_waiters();
-            return Ok(());
+            return Ok(PreviewPreparation::default());
         }
         warm_seed = Some(seed);
     }
     if token.is_cancelled() {
-        return Ok(());
+        return Ok(PreviewPreparation::default());
     }
     let snapshot = load(app, project, &lease)?;
     let draft = chapter_focus.and_then(|anchor| chapter::draft(&snapshot, anchor));
+    let title = if app.checkpoints.is_some()
+        && lease.request.chapter_preview
+        && !lease.request.rebuild
+        && focus.is_none()
+    {
+        chapter::title_draft(&snapshot)
+    } else {
+        None
+    };
+    if lease.request.chapter_preview && draft.is_none() && title.is_none() {
+        return Ok(PreviewPreparation {
+            snapshot: Some((lease, snapshot)),
+            render_first_pass: true,
+            ..Default::default()
+        });
+    }
+    if warm_seed.is_none() {
+        app.store.preview_started(project, id, &lease)?;
+        app.notifications.notify_waiters();
+    }
     let seed = match (draft.is_some(), warm_seed) {
         (true, Some(seed)) => seed,
         (chapter_draft, _) => preview_seed(app, project, &lease, chapter_draft)?,
@@ -1674,12 +2429,7 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
         };
         app.runner
             .preview_chapter_draft(&snapshot, draft.clone(), feedback, anchor, limits, token)
-    } else if app.checkpoints.is_some()
-        && lease.request.chapter_preview
-        && !lease.request.rebuild
-        && focus.is_none()
-        && let Some(title) = chapter::title_draft(&snapshot)
-    {
+    } else if let Some(title) = title {
         hosted::title_page(app, project, &snapshot, &lease.manifest, title, token)
     } else {
         app.runner.preview(
@@ -1692,7 +2442,7 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
     };
     let expected = match result {
         Ok(page) => {
-            publish_preview(app, project, id, &lease, &page, seed_snapshot)?;
+            app.store.page(project, id, &lease, &page, seed_snapshot)?;
             checkpoint::Reference {
                 page: page.physical_page,
                 digest: page.sha256,
@@ -1702,7 +2452,11 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
         Err(error) => {
             app.store.preview_miss(project, id, &lease, &error)?;
             app.notifications.notify_waiters();
-            return Ok(());
+            return Ok(PreviewPreparation {
+                render_first_pass: lease.request.chapter_preview,
+                snapshot: Some((lease, snapshot)),
+                ..Default::default()
+            });
         }
     };
     app.notifications.notify_waiters();
@@ -1711,7 +2465,11 @@ fn preview(app: &AppState, project: &str, id: i64, token: &Cancellation) -> ApiR
     {
         let _ = reference.send(expected);
     }
-    Ok(())
+    Ok(PreviewPreparation {
+        snapshot: Some((lease, snapshot)),
+        render_first_pass: false,
+        ..Default::default()
+    })
 }
 
 fn prepare_checkpoint(
@@ -1736,7 +2494,7 @@ fn checkpoint_source(
     project: &str,
     manifest: &SnapshotManifest,
     path: &str,
-) -> Option<Box<[u8]>> {
+) -> Option<Vec<u8>> {
     let index = manifest
         .entries
         .binary_search_by(|entry| entry.path.as_str().cmp(path))
@@ -1777,36 +2535,181 @@ fn preview_feedback(
     Ok(app
         .store
         .ancestor(project, revision)?
-        .and_then(|(prior, report)| {
+        .and_then(|(_, prior, report)| {
             if !seed_compatible(&prior, manifest) {
                 return None;
             }
-            let files = report
-                .feedback
-                .iter()
-                .map(|record| {
-                    let contents =
-                        app.store
-                            .read_object(project, record.sha256, record.bytes as u64)?;
-                    Ok((record.path.clone(), contents))
-                })
-                .collect::<ApiResult<_>>()
-                .ok()?;
-            Some((prior, Feedback::from_files(files, manifest).ok()?))
+            Some((prior, read_feedback(app, project, &report, manifest)?))
         }))
 }
 
-fn publish_preview(
+enum VerificationFeedback {
+    Prior(Feedback, PredictedRaster),
+    SmallRootAux,
+    Bibliography(Vec<u8>),
+}
+
+fn verification_feedback(
     app: &App,
     project: &str,
-    id: i64,
     lease: &store::Lease,
-    page: &RenderedPage,
-    seed: Option<Sha256Digest>,
-) -> ApiResult<()> {
-    app.store.save_object(project, page.sha256, &page.png)?;
-    app.store.page(project, id, lease, page, seed, None)?;
-    Ok(())
+    snapshot: &Snapshot,
+) -> ApiResult<Option<VerificationFeedback>> {
+    Ok(app
+        .store
+        .ancestor(project, lease.request.revision)?
+        .and_then(|(revision, prior, report)| {
+            let current = &lease.manifest;
+            let prestart_aux = matches!(
+                report.feedback.as_slice(),
+                [record] if record.path.strip_suffix(".aux") == current.root.strip_suffix(".tex")
+                    && (1..=STREAMED_ROOT_AUX_BYTES).contains(&record.bytes)
+            ) && report
+                .passes
+                .iter()
+                .all(|pass| pass.helper.is_none() && pass.helpers.is_empty());
+            let fallback = prestart_aux.then_some(VerificationFeedback::SmallRootAux);
+            if prior.profile_sha256 != current.profile_sha256
+                || prior.project_scope != current.project_scope
+                || prior.root != current.root
+                || prior.entries.len() != current.entries.len()
+                || !prior
+                    .entries
+                    .iter()
+                    .zip(&current.entries)
+                    .all(|(a, b)| a == b || (a.path == b.path && a.path.ends_with(".tex")))
+            {
+                return fallback;
+            }
+            let stem = current.root.strip_suffix(".tex")?;
+            if report
+                .feedback
+                .iter()
+                .any(|entry| entry.path.strip_suffix(".bcf") == Some(stem))
+            {
+                let bibliography = report.feedback.iter().find(|entry| {
+                    entry.path.strip_suffix(".bbl") == Some(stem)
+                        && (1..=1024 * 1024).contains(&entry.bytes)
+                })?;
+                return app
+                    .store
+                    .read_object(project, bibliography.sha256, bibliography.bytes as u64)
+                    .ok()
+                    .map(VerificationFeedback::Bibliography);
+            }
+            if report.passes.len() != 2
+                || report
+                    .passes
+                    .iter()
+                    .any(|pass| pass.helper.is_some() || !pass.helpers.is_empty())
+            {
+                return fallback;
+            }
+            // Leave room for small geometry changes on the new revision. If
+            // the new image reaches the slice boundary, render it in full.
+            let comfortable_pt = f64::from(PREDICTED_RASTER_SLICE) * 0.70;
+            let raster = if report.pages.len() == 1 && !report.passes[0].rerun {
+                PredictedRaster::FirstPage
+            } else if report
+                .pages
+                .iter()
+                .all(|page| page.width_pt < comfortable_pt && page.height_pt < comfortable_pt)
+            {
+                PredictedRaster::Bounded
+            } else {
+                PredictedRaster::Full
+            };
+            let older = app.store.previous_feedback(project, revision).ok()?;
+            let stable = older.is_none_or(|digest| digest == report.passes[1].feedback_sha256)
+                && report.passes.iter().all(|pass| pass.elapsed_ms <= 1_500);
+            let seed = (prestart_aux || stable)
+                .then(|| read_feedback(app, project, &report, current))
+                .flatten();
+            if prestart_aux
+                && let Some(seed) = &seed
+                && let Some(focus) = &lease.request.focus
+                && let Some(prediction) =
+                    predict_title_feedback(app, project, &prior, snapshot, focus, seed)
+            {
+                crate::timing::milliseconds("verification.predict_contents_aux", 0.0);
+                return Some(VerificationFeedback::Prior(prediction, raster));
+            }
+            if stable {
+                seed.map(|seed| VerificationFeedback::Prior(seed, raster))
+                    .or(fallback)
+            } else {
+                fallback
+            }
+        }))
+}
+
+fn predict_title_feedback(
+    app: &App,
+    project: &str,
+    prior: &SnapshotManifest,
+    snapshot: &Snapshot,
+    focus: &Anchor,
+    seed: &Feedback,
+) -> Option<Feedback> {
+    let current = snapshot.manifest();
+    if current.source_bytes > 4 * 1024 * 1024 {
+        return None;
+    }
+    let stem = current.root.strip_suffix(".tex")?;
+    let aux = std::str::from_utf8(seed.root_aux_without_helpers(stem)?).ok()?;
+    if !aux.contains("}{\\contentsline ") {
+        return None;
+    }
+    let mut changed = prior
+        .entries
+        .iter()
+        .zip(&current.entries)
+        .filter(|(a, b)| a != b);
+    let (before, after) = changed.next()?;
+    if changed.next().is_some() || after.path != focus.path {
+        return None;
+    }
+    let EntryContent::File { bytes, sha256 } = before.content else {
+        return None;
+    };
+    let after = snapshot.file(&after.path)?;
+    if bytes > EDIT_SOURCE_BYTES as u64 || after.len() > EDIT_SOURCE_BYTES {
+        return None;
+    }
+    let prior_source = app.store.load_snapshot_file(project, sha256, bytes).ok()?;
+    let predicted = aux_prediction::contents_title(
+        aux,
+        std::str::from_utf8(&prior_source).ok()?,
+        std::str::from_utf8(after).ok()?,
+    )?;
+    if predicted.len() > STREAMED_ROOT_AUX_BYTES {
+        return None;
+    }
+    Feedback::from_files(
+        [(format!("{stem}.aux"), predicted.into_bytes())].into(),
+        current,
+    )
+    .ok()
+}
+
+fn read_feedback(
+    app: &App,
+    project: &str,
+    report: &VerifiedManifest,
+    manifest: &SnapshotManifest,
+) -> Option<Feedback> {
+    let files = report
+        .feedback
+        .iter()
+        .map(|record| {
+            let contents = app
+                .store
+                .read_object(project, record.sha256, record.bytes as u64)?;
+            Ok((record.path.clone(), contents))
+        })
+        .collect::<ApiResult<_>>()
+        .ok()?;
+    Feedback::from_files(files, manifest).ok()
 }
 
 fn seed_compatible(prior: &SnapshotManifest, current: &SnapshotManifest) -> bool {

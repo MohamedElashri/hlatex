@@ -93,16 +93,16 @@ pub(super) fn capture(
     stdout_cap: usize,
     stderr_cap: usize,
     abort: Option<&mut dyn FnMut()>,
-    tick: impl FnMut(),
+    mut tick: impl FnMut(),
 ) -> Result<Captured, BuildError> {
     capture_stream(
-        command,
+        command.stdin(Stdio::null()),
         deadline,
         cancellation,
         Stream::new(stdout_cap),
         stderr_cap,
         abort,
-        tick,
+        |_| tick(),
     )
 }
 
@@ -113,7 +113,15 @@ pub(super) fn hash_stdout(
 ) -> Result<Captured, BuildError> {
     let mut stdout = Stream::new(0);
     stdout.hash = Some((Sha256::new(), 0));
-    capture_stream(command, deadline, cancellation, stdout, 8192, None, || {})
+    capture_stream(
+        command.stdin(Stdio::null()),
+        deadline,
+        cancellation,
+        stdout,
+        8192,
+        None,
+        |_| {},
+    )
 }
 
 fn capture_stream(
@@ -123,11 +131,10 @@ fn capture_stream(
     mut stdout: Stream,
     stderr_cap: usize,
     mut abort: Option<&mut dyn FnMut()>,
-    mut tick: impl FnMut(),
+    mut tick: impl FnMut(&[u8]),
 ) -> Result<Captured, BuildError> {
     cancellation.check()?;
     let mut child = command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -146,7 +153,7 @@ fn capture_stream(
         nonblocking(&stderr_pipe)?;
         loop {
             let progressed = stdout.drain(&mut stdout_pipe)? | stderr.drain(&mut stderr_pipe)?;
-            tick();
+            tick(&stdout.data);
             if cancellation.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
@@ -160,20 +167,31 @@ fn capture_stream(
                 return Ok(Stop::Exited(status));
             }
             if !progressed {
-                if stdout.hash.is_some() && !stdout.done {
-                    // A fixed sleep after a short pipe read throttles tar's
-                    // stream. Bound the readiness wait for cancellation.
-                    let mut pipes = [PollFd::new(&stdout_pipe, PollFlags::IN)];
-                    let timeout = Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 5_000_000,
-                    };
-                    match poll(&mut pipes, Some(&timeout)) {
-                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                        Err(error) => return Err(error.into()),
+                // Wake as soon as either pipe can be drained. Keep the wait
+                // short even if the child has no output so cancellation and
+                // the scope's resource counters are still checked.
+                let timeout = Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 5_000_000,
+                });
+                let ready = match (stdout.done, stderr.done) {
+                    (false, false) => poll(
+                        &mut [
+                            PollFd::new(&stdout_pipe, PollFlags::IN),
+                            PollFd::new(&stderr_pipe, PollFlags::IN),
+                        ],
+                        timeout,
+                    ),
+                    (false, true) => poll(&mut [PollFd::new(&stdout_pipe, PollFlags::IN)], timeout),
+                    (true, false) => poll(&mut [PollFd::new(&stderr_pipe, PollFlags::IN)], timeout),
+                    (true, true) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
                     }
-                } else {
-                    std::thread::sleep(Duration::from_millis(5));
+                };
+                match ready {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -263,8 +281,9 @@ impl Job<'_> {
         &self,
         deadline: Instant,
         cancellation: &Cancellation,
-        stdout_cap: usize,
+        (stdout_cap, mut observe): (usize, Option<super::OutputObserver<'_>>),
         stderr_cap: usize,
+        stdin: Stdio,
     ) -> Result<JobResult, BuildError> {
         let state = self.bundle.join("state");
         let scope_file = self.bundle.join("scope");
@@ -279,14 +298,17 @@ impl Job<'_> {
         let mut stop_scope = || {
             let _ = systemctl("stop", &unit);
         };
-        let outcome = capture(
-            &mut command,
+        let outcome = capture_stream(
+            command.stdin(stdin),
             deadline,
             cancellation,
-            stdout_cap,
+            Stream::new(stdout_cap),
             stderr_cap,
             Some(&mut stop_scope),
-            || {
+            |stdout| {
+                if let Some(observe) = &mut observe {
+                    observe(stdout);
+                }
                 if cgroup.is_none() {
                     cgroup = scope_path(&scope_file, &unit);
                 }
@@ -650,10 +672,12 @@ pub(super) fn recover_jobs(jobs: &Path) -> Result<(), BuildError> {
         })?;
         let kind = [
             "hlatex-pass-",
+            "hlatex-source-",
             "hlatex-helper-",
             "hlatex-pdf-",
             "hlatex-page-input-",
             "hlatex-checkpoint-",
+            "hlatex-texyon-",
             "hlatex-runtime-",
         ]
         .into_iter()

@@ -1,6 +1,8 @@
 # Academic preview runtime
 
-The runtime combines the pinned Debian academic runtime with a Poppler renderer and a separate TeXyoN process. Both helpers run inside the offline gVisor sandbox. Poppler renders the first page and can keep a PDF open while rendering pages for the continuous viewer. Scrip uses TeXyoN for eligible warm chapter drafts. Verification and PDF export use XeLaTeX.
+The runtime combines the pinned Debian academic runtime with a Poppler renderer and a separate TeXyoN process. Both helpers run inside the offline gVisor sandbox. Poppler renders the first page and can keep a PDF open while rendering pages for the continuous viewer. Scrip uses TeXyoN for resident document and chapter drafts. Verification and PDF export use XeLaTeX.
+
+For Patras drafts, the academic runner supplies missing preview files such as `babel.sty`, `biblatex.sty`, and `glossaries.sty` from the authenticated TeX Live tree. The preview pack takes precedence when it already provides a file.
 
 The source archive includes TeXyoN commit `e665e209408f4ce68ad5f5f5a156e0428d6dcd99`, its HarfBuzz submodule, the applied patch, the Cargo lockfile and dependency sources, and the MuPDF 1.24.9 source. TeXyoN with MuPDF is distributed under AGPL-3.0-or-later. See the included TeXyoN notices and licenses. The page renderer links to Poppler from the academic runtime. [Base runtime and Debian sources][base] · [ICU 74 source][icu] · [TeX Live sources][texlive]
 

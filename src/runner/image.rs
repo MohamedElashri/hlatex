@@ -21,6 +21,9 @@ pub(super) struct Runtime {
     work: Option<TempDir>,
     pub(super) rootfs: PathBuf,
     pub(super) runsc: PathBuf,
+    pub(super) xelatex_inputs: Option<String>,
+    #[cfg(feature = "texyon-preview")]
+    pub(super) texyon_pack: Option<PathBuf>,
     unconfirmed: AtomicBool,
 }
 
@@ -76,10 +79,24 @@ impl Runtime {
             })?;
             Ok::<_, BuildError>((tools?, root?))
         })?;
+        let xelatex_inputs = if profile.id() == "tl-xe-academic-1" {
+            xelatex_inputs_without_empty_config(&rootfs)
+        } else {
+            None
+        };
+        #[cfg(feature = "texyon-preview")]
+        let texyon_pack = if profile.id() == "tl-xe-academic-1" {
+            super::texyon::supplemental_pack(&rootfs, work.path())
+        } else {
+            None
+        };
         Ok(Self {
             work: Some(work),
             rootfs,
             runsc: target_runsc,
+            xelatex_inputs,
+            #[cfg(feature = "texyon-preview")]
+            texyon_pack,
             unconfirmed: AtomicBool::new(false),
         })
     }
@@ -155,6 +172,49 @@ impl Runtime {
     pub(super) fn has_unconfirmed_job(&self) -> bool {
         self.unconfirmed.load(Ordering::Relaxed)
     }
+}
+
+fn xelatex_inputs_without_empty_config(rootfs: &Path) -> Option<String> {
+    let system = fs::read_to_string(rootfs.join("etc/texmf/web2c/texmf.cnf")).ok()?;
+    let distribution =
+        fs::read_to_string(rootfs.join("usr/share/texlive/texmf-dist/web2c/texmf.cnf")).ok()?;
+    let setting =
+        |name| texmf_setting(&system, name).or_else(|| texmf_setting(&distribution, name));
+    if setting("TEXMFSYSCONFIG")? != "/etc/texmf" {
+        return None;
+    }
+    let tree = rootfs.join("etc/texmf/tex");
+    if !fs::symlink_metadata(&tree).ok()?.is_dir() {
+        return None;
+    }
+    let mut directories = vec![tree];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            directories.push(entry.path());
+        }
+    }
+    let texmf = setting("TEXMF")?;
+    let inputs = setting("TEXINPUTS.xelatex")?;
+    if inputs != "$TEXMFDOTDIR;$TEXMF/tex/{xelatex,latex,xetex,generic,}//"
+        || setting("TEXINPUTS_xelatex").is_some()
+        || !texmf.contains(",$TEXMFSYSCONFIG,")
+    {
+        return None;
+    }
+    // Keep every other search segment and leave the general TEXMF settings intact.
+    let trees = texmf.replacen(",$TEXMFSYSCONFIG,", ",", 1);
+    Some(inputs.replacen("$TEXMF/", &format!("{trees}/"), 1))
+}
+
+fn texmf_setting<'a>(configuration: &'a str, name: &str) -> Option<&'a str> {
+    configuration.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == name).then(|| value.trim())
+    })
 }
 
 pub(super) fn install(
@@ -431,4 +491,34 @@ fn pin_error(target: &Path) -> BuildError {
         ErrorCode::IncompatibleProfile,
         format!("{name} does not match the selected toolchain lock"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xelatex_search_keeps_system_tree_when_it_contains_an_input() {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let tree = root.join("etc/texmf/tex/generic");
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(root.join("etc/texmf/web2c")).unwrap();
+        fs::write(root.join("etc/texmf/web2c/texmf.cnf"), "").unwrap();
+        let distribution = root.join("usr/share/texlive/texmf-dist/web2c");
+        fs::create_dir_all(&distribution).unwrap();
+        fs::write(
+            distribution.join("texmf.cnf"),
+            "TEXMFSYSCONFIG = /etc/texmf\n\
+             TEXMF = {$TEXMFHOME,$TEXMFSYSCONFIG,!!$TEXMFDIST}\n\
+             TEXINPUTS.xelatex = $TEXMFDOTDIR;$TEXMF/tex/{xelatex,latex,xetex,generic,}//\n",
+        )
+        .unwrap();
+        assert_eq!(
+            xelatex_inputs_without_empty_config(root).as_deref(),
+            Some("$TEXMFDOTDIR;{$TEXMFHOME,!!$TEXMFDIST}/tex/{xelatex,latex,xetex,generic,}//")
+        );
+        fs::write(tree.join("local.cfg"), "").unwrap();
+        assert!(xelatex_inputs_without_empty_config(root).is_none());
+    }
 }

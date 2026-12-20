@@ -11,6 +11,7 @@ description = "Headless LaTeX compilation and preview engine"
 include = ["/src", "/tests", "/examples", "/docs/socket-api.md", "/profiles/*.lock.json", "/build.rs", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [features]
+bundled-sqlite = ["rusqlite/bundled"]
 texyon-preview = ["dep:rmp-serde", "dep:serde_bytes"]
 
 [dependencies]

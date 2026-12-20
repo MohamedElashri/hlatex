@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{BuildError, ErrorCode, Sha256Digest, Stage};
 pub use crate::runner::PreviewImage as HostedImage;
-use crate::runner::{Anchor, Cancellation, RenderedPage};
+use crate::runner::{Anchor, Cancellation, FirstPass, RenderedPage};
 use crate::snapshot::{EntryContent, Snapshot, SnapshotManifest, portable_relative};
 
 use super::{
@@ -19,6 +19,20 @@ use super::{
 };
 
 pub(super) const DRAFT_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const OPENING_PASS_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) struct OpeningPass {
+    snapshot: Sha256Digest,
+    pass: FirstPass,
+}
+
+pub(super) fn take_opening_pass(app: &App, snapshot: Sha256Digest) -> Option<FirstPass> {
+    let mut slot = app.first_pass.lock().ok()?;
+    if slot.as_ref()?.snapshot == snapshot {
+        return slot.take().map(|entry| entry.pass);
+    }
+    None
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +143,7 @@ impl HostedPreviews {
         self.draft_with_format(project, snapshot, focus, true).await
     }
 
-    /// Attempt the root preview of an unopened project without a title draft.
+    /// Attempt the first root preview while the initial snapshot is being admitted.
     /// `None` leaves preview admission to the caller. An error reports a failed attempt.
     /// The caller can proceed directly to clean verification after a completed attempt.
     pub async fn initial_page(
@@ -142,28 +156,43 @@ impl HostedPreviews {
             return None;
         }
         render(app, move |app, token| {
-            scoped_manifest(app, &project, snapshot.manifest())?;
-            if app.store.head_identity(&project).ok()?.is_some()
+            let manifest = scoped_manifest(app, &project, snapshot.manifest())?;
+            // Admission may already have published this snapshot's head.
+            if app
+                .store
+                .head_identity(&project)
+                .ok()?
+                .is_some_and(|(_, head)| head != manifest.snapshot_sha256.to_string())
                 || chapter::title_draft(&snapshot).is_some()
             {
                 return None;
             }
-            let result = app
-                .runner
-                .initial_preview_image(&snapshot, app.preview_limits, token);
+            let result = app.runner.initial_preview_image(&snapshot, token);
             snapshot.check_current_source().ok()?;
-            Some(result.map(|image| HostedFrame {
-                image,
-                local_page: 1,
-                chapter: false,
-                checkpoint: false,
+            token.check().ok()?;
+            Some(result.map(|(image, pass)| {
+                if let Some(pass) = pass
+                    && pass.retained_bytes() <= OPENING_PASS_BYTES
+                    && let Ok(mut slot) = app.first_pass.lock()
+                {
+                    *slot = Some(OpeningPass {
+                        snapshot: manifest.snapshot_sha256,
+                        pass,
+                    });
+                }
+                HostedFrame {
+                    image,
+                    local_page: 1,
+                    chapter: false,
+                    checkpoint: false,
+                }
             }))
         })
         .await
     }
 
-    /// Qualify a chapter checkpoint in the background after a verified view.
-    /// Dropping the future cancels an in-progress qualification.
+    /// Warm a resident preview for the active source.
+    /// Returns whether a qualified XeLaTeX chapter checkpoint is ready.
     pub async fn prewarm_chapter(
         &self,
         project: String,
@@ -173,6 +202,19 @@ impl HostedPreviews {
         let Some(app) = self.0.upgrade() else {
             return false;
         };
+        #[cfg(feature = "texyon-preview")]
+        if app.fast_previews.is_some() {
+            // Warm the editor's active source even when it needs the whole
+            // document. Verified documents use their XeLaTeX raster as usual.
+            fast_draft(
+                app.clone(),
+                project.clone(),
+                snapshot.clone(),
+                focus.clone(),
+                false,
+            )
+            .await;
+        }
         if focus.path == snapshot.manifest().root {
             return false;
         }
@@ -293,6 +335,7 @@ impl HostedPreviews {
                 project.clone(),
                 snapshot.clone(),
                 focus.clone(),
+                true,
             )
             .await
         {
@@ -326,6 +369,7 @@ async fn fast_draft(
     project: String,
     snapshot: Snapshot,
     focus: Anchor,
+    publish: bool,
 ) -> Option<HostedFrame> {
     let permit = app.fast_previews.as_ref()?.admit().await?;
     let on_drop = CancelOnDrop(Cancellation::default());
@@ -338,12 +382,13 @@ async fn fast_draft(
         }
         // Unsaved text can produce an in-memory draft before a revision exists.
         // Saved sources can still reuse the currently verified revision.
-        let verified = !snapshot.has_local_overlay()
-            && scoped_manifest(&app, &project, snapshot.manifest()).is_none();
+        let publish = publish
+            && (snapshot.has_local_overlay()
+                || scoped_manifest(&app, &project, snapshot.manifest()).is_some());
         let page = app
             .fast_previews
             .as_ref()?
-            .view(&app, &project, &snapshot, &focus, &token, !verified)?;
+            .view(&app, &project, &snapshot, &focus, &token, publish)?;
         snapshot.check_current_source().ok()?;
         token.check().ok()?;
         Some(page)
@@ -650,7 +695,7 @@ fn remote_draft(
     let snapshot = Snapshot::from_manifest(manifest.clone(), app.runner.profile(), |digest, _| {
         blobs
             .get(&digest)
-            .map(|bytes| Box::from(*bytes))
+            .map(|bytes| bytes.to_vec())
             .ok_or_else(|| {
                 BuildError::new(
                     Stage::Snapshot,

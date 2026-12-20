@@ -20,3 +20,29 @@ and run `latexmk -norc -xelatex -interaction=nonstopmode -halt-on-error
 24.02, run `python3 tests/compatibility.py --reference-dir DIR` to print the
 reference page counts and text digests. Pass the hlatex executable to the script
 to compare its builds with the checked-in reference.
+
+## Patras desktop release check
+
+Set `HLATEX_RUNTIME_ARCHIVE` and `HLATEX_RUNSC` to the locked academic runtime
+and gVisor executable. Use the candidate Scrip launcher, Scrip's desktop
+benchmark, and a stock hlatex build on a host with Xvfb, xdotool, GTK
+accessibility, and the benchmark's Python dependencies.
+
+```sh
+python3 packaging/test-patras-release.py \
+  --scrip /path/to/candidate-launcher \
+  --desktop-benchmark /path/to/scrip/tests/desktop_benchmark.py \
+  --stock-hlatex /path/to/stock-hlatex \
+  --output-dir target/release-checks
+```
+
+The check requires each of six measured edits to change pixels in under one
+second and paint a verified frame in under three seconds. It also checks the
+syntax diagnostic, undo, and export through the desktop benchmark, and compares the
+exported PDF byte for byte with a separate clean XeLaTeX build. The output
+directory retains the benchmark report, logs, and clean reference PDF.
+
+The native academic CI tests compare serial and replayed PDF, SyncTeX,
+feedback, and page geometry for changes to prose, the preamble, pagination,
+and the bibliography. The desktop gate measures the Patras prose edits on
+the tested host.

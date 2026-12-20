@@ -30,7 +30,12 @@ impl Artifact {
         &self.storage[self.range.clone()]
     }
 
-    pub(super) fn new(name: &'static str, mut range: Range<usize>, storage: &Arc<Vec<u8>>) -> Self {
+    pub(super) fn from_capture(
+        name: &'static str,
+        mut range: Range<usize>,
+        storage: &Arc<Vec<u8>>,
+        observed: Option<&(Range<usize>, Sha256Digest)>,
+    ) -> Self {
         let truncated = matches!(name, "stdout" | "stderr" | "log") && range.len() > LOG_CAP;
         if truncated {
             range.end = range.start + LOG_CAP;
@@ -38,7 +43,10 @@ impl Artifact {
         Self {
             name,
             size: range.len(),
-            sha256: Sha256Digest::of(&storage[range.clone()]),
+            sha256: observed.filter(|(hashed, _)| *hashed == range).map_or_else(
+                || Sha256Digest::of(&storage[range.clone()]),
+                |(_, digest)| *digest,
+            ),
             truncated,
             storage: Arc::clone(storage),
             range,

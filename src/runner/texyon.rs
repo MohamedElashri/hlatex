@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,25 +9,128 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 
-use crate::model::{BuildError, ErrorCode};
+use crate::model::{BuildError, ErrorCode, IdentityHash, Sha256Digest};
 use crate::profile::{FIXED_CLOCK, JobLimits};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{EntryContent, ManifestEntry, Snapshot, SnapshotManifest, portable_relative};
 
 use super::preview::MAX_RGB_PIXELS;
 use super::supervise::Resident;
 use super::{Anchor, Cancellation, PreviewImage, Runner, runner_error, storage_error};
 
 const ENGINE: &str = "/usr/libexec/hlatex/texyon-support/engine";
+const PACK: &str = "/usr/libexec/hlatex/texyon-support/pack";
+const TEXMF: &str = "/usr/share/texlive/texmf-dist/tex";
+const RUNTIME_FILES: &str = include_str!("texyon-runtime-files.txt");
 const SCALE: f64 = 96.0 / 72.0;
 const MAX_REPLY: usize = 32 * 1024 * 1024;
 const MAX_PAGES: usize = 10_000;
+const MAX_SOURCE_FILES: usize = 256;
+const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Supplement the draft pack with files from the same authenticated runtime.
+/// Keep its original format dump and prefer its files when both supply a name.
+pub(super) fn supplemental_pack(root: &Path, work: &Path) -> Option<PathBuf> {
+    let base = root.join(&PACK[1..]);
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(base.join("manifest.json")).ok()?).ok()?;
+    let files = manifest.get_mut("files")?.as_object_mut()?;
+    if files
+        .keys()
+        .any(|name| !portable_relative(name) || name.contains('/'))
+    {
+        return None;
+    }
+    let mut additions = BTreeMap::new();
+    for relative in RUNTIME_FILES.lines() {
+        let name = relative.rsplit('/').next()?;
+        if files.contains_key(name) {
+            continue;
+        }
+        let asset = format!("{TEXMF}/{relative}");
+        let metadata = fs::symlink_metadata(root.join(&asset[1..])).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        files.insert(name.to_owned(), json!(metadata.len()));
+        additions.insert(name, PathBuf::from(asset));
+    }
+    if additions.is_empty() {
+        return None;
+    }
+    let pack = work.join("texyon-pack");
+    fs::create_dir(&pack).ok()?;
+    fs::set_permissions(&pack, Permissions::from_mode(0o755)).ok()?;
+    let pack_files = pack.join("files");
+    fs::create_dir(&pack_files).ok()?;
+    fs::set_permissions(&pack_files, Permissions::from_mode(0o755)).ok()?;
+    let mut total = 0u64;
+    for (name, size) in files {
+        total = total.checked_add(size.as_u64()?)?;
+        let target = additions
+            .get(name.as_str())
+            .cloned()
+            .unwrap_or_else(|| Path::new(PACK).join("files").join(name));
+        symlink(target, pack_files.join(name)).ok()?;
+    }
+    manifest["totalBytes"] = json!(total);
+    let path = pack.join("manifest.json");
+    fs::write(&path, serde_json::to_vec(&manifest).ok()?).ok()?;
+    fs::set_permissions(path, Permissions::from_mode(0o444)).ok()?;
+    Some(pack)
+}
+
+fn editable_bytes(entry: &ManifestEntry) -> Option<u64> {
+    match entry.content {
+        EntryContent::File { bytes, .. } if entry.path.ends_with(".tex") => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Identify the files a full-document worker cannot update through its editor protocol.
+pub(crate) fn document_identity(manifest: &SnapshotManifest) -> Option<Sha256Digest> {
+    let mut hash = IdentityHash::new(b"hlatex/texyon-document/v1");
+    hash.field(manifest.project_scope.bytes());
+    hash.field(manifest.profile_sha256.bytes());
+    hash.field(manifest.root.as_bytes());
+    let mut files = 0;
+    let mut bytes = 0;
+    for entry in &manifest.entries {
+        if let Some(size) = editable_bytes(entry) {
+            files += 1;
+            bytes += size;
+            if files > MAX_SOURCE_FILES
+                || size > super::MAX_CHECKPOINT_SOURCE as u64
+                || bytes > MAX_SOURCE_BYTES as u64
+            {
+                return None;
+            }
+            hash.field(b"editable");
+            hash.field(entry.path.as_bytes());
+        } else {
+            hash.field(b"fixed");
+            hash.field(&serde_json::to_vec(entry).ok()?);
+        }
+    }
+    Some(hash.finish())
+}
+
+fn document_sources(snapshot: &Snapshot) -> Result<BTreeMap<&str, &str>, BuildError> {
+    snapshot
+        .manifest()
+        .entries
+        .iter()
+        .filter(|entry| editable_bytes(entry).is_some())
+        .map(|entry| Ok((entry.path.as_str(), source_text(snapshot, &entry.path)?)))
+        .collect()
+}
 
 pub(crate) struct Texyon {
     worker: Resident,
     primary: String,
-    chapter: String,
-    source: String,
-    revision: u64,
+    sources: BTreeMap<String, Source>,
+    edited: bool,
+    focus_path: String,
+    mapped_line: Option<u32>,
     page: Option<usize>,
     page_count: usize,
     surfaces: BTreeMap<usize, Surface>,
@@ -34,6 +138,12 @@ pub(crate) struct Texyon {
     qualified: bool,
     timings: bool,
     expires: Instant,
+}
+
+struct Source {
+    text: String,
+    digest: Sha256Digest,
+    revision: u64,
 }
 
 #[derive(Deserialize)]
@@ -111,14 +221,15 @@ impl Runner {
             && self
                 .runtime
                 .rootfs
-                .join("usr/libexec/hlatex/texyon-support/pack/manifest.json")
+                .join(&PACK[1..])
+                .join("manifest.json")
                 .is_file()
     }
 
     pub(crate) fn start_texyon(
         &self,
         snapshot: &Snapshot,
-        wrapper: Vec<u8>,
+        wrapper: Option<Vec<u8>>,
         focus: &Anchor,
         limits: JobLimits,
         cancellation: &Cancellation,
@@ -127,11 +238,21 @@ impl Runner {
         if self.runtime.has_unconfirmed_job() || !self.supports_texyon() {
             return Err(protocol("TeXyoN runtime is unavailable"));
         }
-        let draft = snapshot.preview_root(wrapper, self.profile())?;
-        let chapter = focus.path.as_str();
+        let is_chapter = wrapper.is_some();
+        let wrapped = wrapper
+            .map(|wrapper| snapshot.preview_root(wrapper, self.profile()))
+            .transpose()?;
+        let draft = wrapped.as_ref().unwrap_or(snapshot);
+        let editable = focus.path.as_str();
         let primary = draft.manifest().root.clone();
-        let primary_text = source_text(&draft, &primary)?;
-        let source = source_text(&draft, chapter)?;
+        let primary_text = source_text(draft, &primary)?;
+        let sources = if is_chapter {
+            BTreeMap::from([(editable, source_text(draft, editable)?)])
+        } else {
+            document_sources(draft)?
+        };
+        let mut texts = sources.clone();
+        texts.insert(primary.as_str(), primary_text);
         let work = self.job_dir("hlatex-texyon-")?;
         let staged = work.path().join("project");
         draft.materialize(&staged)?;
@@ -141,12 +262,17 @@ impl Runner {
         let drive = control.join("drive.sh");
         fs::write(&drive, include_bytes!("texyon_start.sh")).map_err(storage_error)?;
         fs::set_permissions(&drive, Permissions::from_mode(0o444)).map_err(storage_error)?;
-        let spec = self.spec(
-            &staged.join("src"),
-            Some(&control),
-            &["/bin/sh", "/mnt/drive.sh"],
-            limits,
-        );
+        let mut arguments = vec!["/bin/sh", "/mnt/drive.sh"];
+        if self.runtime.texyon_pack.is_some() {
+            arguments.push("/opt");
+        }
+        let mut spec = self.spec(&staged.join("src"), Some(&control), &arguments, limits);
+        if let Some(pack) = &self.runtime.texyon_pack {
+            spec["mounts"]
+                .as_array_mut()
+                .expect("OCI mounts")
+                .push(super::bind(pack, "/opt"));
+        }
         fs::write(
             work.path().join("config.json"),
             serde_json::to_vec(&spec).map_err(storage_error)?,
@@ -156,10 +282,23 @@ impl Runner {
         let worker = Resident::start(self.runtime.clone(), work, limits)?;
         let mut preview = Texyon {
             worker,
-            primary,
-            chapter: chapter.to_owned(),
-            source: source.to_owned(),
-            revision: 0,
+            primary: primary.clone(),
+            sources: sources
+                .into_iter()
+                .map(|(path, text)| {
+                    Ok((
+                        path.to_owned(),
+                        Source {
+                            text: text.to_owned(),
+                            digest: source_digest(draft, path)?,
+                            revision: 0,
+                        },
+                    ))
+                })
+                .collect::<Result<_, BuildError>>()?,
+            edited: false,
+            focus_path: focus.path.clone(),
+            mapped_line: None,
             page: None,
             page_count: 0,
             surfaces: BTreeMap::new(),
@@ -173,7 +312,7 @@ impl Runner {
             &json!({
                 "op": "open", "root": "/src", "primary": preview.primary,
                 "format": "latex", "raster": true, "patches": true,
-                "initialFocus": { "path": chapter, "line": focus.line },
+                "initialFocus": { "path": editable, "line": focus.line },
                 "exactViewport": true,
                 "buildDate": FIXED_CLOCK.source_date_epoch
             }),
@@ -186,8 +325,8 @@ impl Runner {
         let initial = preview.request(
             &json!({
                 "op": "compile",
-                "files": preview.files(0),
-                "texts": BTreeMap::from([(preview.primary.as_str(), primary_text), (chapter, source)]),
+                "files": preview.files(),
+                "texts": texts,
                 "edits": {}, "viewport": [0, 0], "scale": 0.25
             }),
             deadline,
@@ -205,61 +344,84 @@ impl Runner {
 }
 
 impl Texyon {
+    pub(crate) fn supports_source(&self, path: &str) -> bool {
+        self.sources.contains_key(path)
+    }
+
     pub(crate) fn expired(&self) -> bool {
         Instant::now() >= self.expires
     }
 
+    pub(crate) fn renewal_due(&self) -> bool {
+        self.expires.saturating_duration_since(Instant::now()) <= Duration::from_secs(15)
+    }
+
     pub(crate) fn prime(&mut self, focus: &Anchor, token: &Cancellation) -> Result<(), BuildError> {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let Some(page) = self.locate(focus, deadline, token)? else {
-            return Ok(());
-        };
-        for index in page.saturating_sub(1)..=page + 1 {
-            if index < self.page_count {
-                self.full_rasters(&[index], deadline, token)?;
-            }
+        let mapped = self.locate(focus, deadline, token)?;
+        let page = mapped.unwrap_or(0);
+        if page < self.page_count {
+            self.full_rasters(&[page], deadline, token)?;
         }
         self.page = Some(page);
+        self.mapped_line = mapped.map(|_| focus.line);
         Ok(())
     }
 
     pub(crate) fn render(
         &mut self,
-        source: &str,
+        snapshot: &Snapshot,
         focus: &Anchor,
     ) -> Result<Option<(usize, PreviewImage)>, BuildError> {
         let deadline = Instant::now() + Duration::from_millis(450);
-        // Drain the reply even when Scribe supersedes the request. The next
+        // Drain the reply even when Scrip supersedes the request. The next
         // generation can then reuse the session and follow up on its new state.
         let token = Cancellation::default();
         let mut edited = None;
-        if source != self.source {
-            let revision = self.revision + 1;
-            let (from, to, insert, line) = replacement(&self.source, source);
-            let hint = self.page.unwrap_or(0);
-            let first_edit = usize::from(self.revision == 0 && self.page.is_some());
-            let first = hint.saturating_sub(first_edit);
-            // A change below the focus can contain an error past the visible
-            // page. Such an edit must finish typesetting before it can replace
-            // the last good preview.
-            let viewport = (line <= focus.line as usize).then_some([first, hint]);
-            let edit = json!({
-                "base": self.revision, "from": from, "to": to, "insert": insert
-            });
-            let result = self.request(
-                &json!({
-                    "op": "compile", "files": self.files(revision), "texts": {},
-                    "edits": BTreeMap::from([(self.chapter.as_str(), edit)]),
-                    "viewport": viewport, "scale": viewport.map(|_| SCALE),
-                    "rasterFocus": { "path": focus.path, "line": focus.line }
+        let mut changes = BTreeMap::new();
+        let mut files = self.files();
+        let mut edits = BTreeMap::new();
+        let mut edit_at_focus = false;
+        for (path, old) in &self.sources {
+            let digest = source_digest(snapshot, path)?;
+            if digest == old.digest {
+                continue;
+            }
+            let text = source_text(snapshot, path)?;
+            let (from, to, insert, line) = replacement(&old.text, text);
+            edit_at_focus = focus.path == *path && line <= focus.line as usize;
+            files.insert(path.as_str(), old.revision + 1);
+            edits.insert(
+                path.as_str(),
+                json!({
+                    "base": old.revision, "from": from, "to": to, "insert": insert
                 }),
-                deadline,
-                &token,
-            )?;
+            );
+            changes.insert(path.clone(), (text, digest));
+        }
+        if !edits.is_empty() {
+            let hint = self.page.unwrap_or(0);
+            let first_edit = usize::from(!self.edited && self.page.is_some());
+            let first = hint.saturating_sub(first_edit);
+            // Edits in other sources or below the focus can affect the tail.
+            let viewport = (edits.len() == 1 && edit_at_focus && self.focus_path == focus.path)
+                .then_some([first, hint]);
+            let request = json!({
+                "op": "compile", "files": files, "texts": {}, "edits": edits,
+                "viewport": viewport, "scale": viewport.map(|_| SCALE),
+                "rasterFocus": { "path": focus.path, "line": focus.line }
+            });
+            let result = self.request(&request, deadline, &token)?;
             self.compiled(&result)?;
-            self.revision = revision;
-            self.source.clear();
-            self.source.push_str(source);
+            self.edited = true;
+            self.mapped_line = None;
+            for (path, (text, digest)) in changes {
+                let source = self.sources.get_mut(&path).expect("known preview source");
+                source.revision += 1;
+                source.digest = digest;
+                source.text.clear();
+                source.text.push_str(text);
+            }
             if !self.qualified || !result.published {
                 self.surfaces.clear();
                 return Ok(None);
@@ -269,7 +431,11 @@ impl Texyon {
         if !self.qualified {
             return Ok(None);
         }
-        let mut page = self.locate(focus, deadline, &token)?;
+        let mut page = if self.focus_path == focus.path && self.mapped_line == Some(focus.line) {
+            self.page
+        } else {
+            self.locate(focus, deadline, &token)?
+        };
         if page.is_none() && edited.as_ref().is_some_and(|result| result.tail_pending) {
             self.update_surfaces(edited.take().expect("checked the pending report"))?;
             self.finish_tail(true, deadline, &token)?;
@@ -279,10 +445,13 @@ impl Texyon {
             page = self.locate(focus, deadline, &token)?;
         }
         let Some(page) = page else {
+            self.mapped_line = None;
             self.surfaces.clear();
             return Ok(None);
         };
         self.page = Some(page);
+        self.focus_path.clone_from(&focus.path);
+        self.mapped_line = Some(focus.line);
         if let Some(result) = edited {
             self.update_surfaces(result)?;
         }
@@ -341,11 +510,14 @@ impl Texyon {
         Ok(())
     }
 
-    fn files(&self, revision: u64) -> BTreeMap<&str, u64> {
-        BTreeMap::from([
-            (self.primary.as_str(), 0),
-            (self.chapter.as_str(), revision),
-        ])
+    fn files(&self) -> BTreeMap<&str, u64> {
+        let mut files = BTreeMap::from([(self.primary.as_str(), 0)]);
+        files.extend(
+            self.sources
+                .iter()
+                .map(|(path, source)| (path.as_str(), source.revision)),
+        );
+        files
     }
 
     fn locate(
@@ -545,6 +717,17 @@ impl Surface {
     }
 }
 
+fn source_digest(snapshot: &Snapshot, path: &str) -> Result<Sha256Digest, BuildError> {
+    let entries = &snapshot.manifest().entries;
+    let index = entries
+        .binary_search_by(|entry| entry.path.as_str().cmp(path))
+        .map_err(|_| protocol("TeXyoN source is absent or unsupported"))?;
+    match entries[index].content {
+        EntryContent::File { sha256, .. } => Ok(sha256),
+        EntryContent::Directory => Err(protocol("TeXyoN source is absent or unsupported")),
+    }
+}
+
 fn source_text<'a>(snapshot: &'a Snapshot, path: &str) -> Result<&'a str, BuildError> {
     snapshot
         .file(path)
@@ -584,6 +767,78 @@ fn protocol(message: &str) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_pack_keeps_base_files_and_links_locked_texlive_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let base = root.path().join(&PACK[1..]);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("manifest.json"),
+            br#"{"format":"latex.fmt","files":{"latex.fmt":3,"babel.sty":4},"totalBytes":7}"#,
+        )
+        .unwrap();
+        assert!(supplemental_pack(root.path(), work.path()).is_none());
+        for relative in RUNTIME_FILES.lines() {
+            let path = root.path().join(&TEXMF[1..]).join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"tex").unwrap();
+        }
+        let pack = supplemental_pack(root.path(), work.path()).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(pack.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["format"], "latex.fmt");
+        assert_eq!(manifest["files"]["babel.sty"], 4);
+        assert_eq!(manifest["files"]["adjustbox.sty"], 3);
+        assert_eq!(
+            manifest["totalBytes"],
+            7 + 3 * (RUNTIME_FILES.lines().count() - 1)
+        );
+        assert_eq!(
+            fs::read_link(pack.join("files/babel.sty")).unwrap(),
+            Path::new(PACK).join("files/babel.sty")
+        );
+        assert_eq!(
+            fs::read_link(pack.join("files/adjustbox.sty")).unwrap(),
+            Path::new(TEXMF).join("latex/adjustbox/adjustbox.sty")
+        );
+    }
+
+    #[test]
+    fn document_identity_tracks_fixed_inputs_and_editable_paths() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("main.tex");
+        let included = project.path().join("included.tex");
+        let style = project.path().join("local.sty");
+        fs::write(&root, "Root").unwrap();
+        fs::write(&included, "Included").unwrap();
+        fs::write(&style, "Style").unwrap();
+        let profile = crate::profile::Profile::resolve("tl-xe-academic-1").unwrap();
+        let identity = || {
+            let snapshot = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+            document_identity(snapshot.manifest()).unwrap()
+        };
+        let before = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+        let original = identity();
+        fs::write(&root, "New root text").unwrap();
+        fs::write(&included, "New included text").unwrap();
+        assert_eq!(identity(), original);
+        let after = Snapshot::capture(project.path(), "main.tex", &profile).unwrap();
+        assert_ne!(
+            source_digest(&before, "included.tex").unwrap(),
+            source_digest(&after, "included.tex").unwrap()
+        );
+        assert_eq!(
+            source_digest(&before, "local.sty").unwrap(),
+            source_digest(&after, "local.sty").unwrap()
+        );
+        fs::write(&style, "Updated style").unwrap();
+        let updated_style = identity();
+        assert_ne!(updated_style, original);
+        fs::write(project.path().join("added.tex"), "").unwrap();
+        assert_ne!(identity(), updated_style);
+    }
 
     #[test]
     fn replacement_uses_utf16_and_keeps_complete_unicode() {

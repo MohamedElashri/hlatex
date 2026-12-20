@@ -21,6 +21,10 @@ pub(super) fn allowed(path: &str) -> bool {
 }
 
 impl Feedback {
+    pub(super) fn from_root_aux(stem: &str, data: &[u8]) -> Self {
+        Self(BTreeMap::from([(format!("{stem}.aux"), data.to_vec())]))
+    }
+
     pub(crate) fn from_files(
         files: BTreeMap<String, Vec<u8>>,
         manifest: &SnapshotManifest,
@@ -79,23 +83,42 @@ impl Feedback {
         Ok(state)
     }
 
-    pub(super) fn materialize(&self, dest: &Path, snapshot: &Snapshot) -> Result<(), BuildError> {
+    pub(super) fn materialize(&self, dest: &Path, snapshot: &Snapshot) -> Result<bool, BuildError> {
+        let mut directories = snapshot
+            .manifest()
+            .entries
+            .iter()
+            .filter(|entry| entry.content == EntryContent::Directory)
+            .peekable();
+        if self.0.is_empty() && directories.peek().is_none() {
+            return Ok(false);
+        }
         fs::create_dir(dest).map_err(storage_error)?;
-        for entry in &snapshot.manifest().entries {
-            if entry.content == EntryContent::Directory {
-                fs::create_dir(dest.join(&entry.path)).map_err(storage_error)?;
-            }
+        for entry in directories {
+            fs::create_dir(dest.join(&entry.path)).map_err(storage_error)?;
         }
         for (path, data) in &self.0 {
             fs::write(dest.join(path), data).map_err(storage_error)?;
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub(crate) fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+    pub(crate) fn files(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
         self.0
             .iter()
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+    }
+
+    pub(crate) fn root_aux_without_helpers(&self, stem: &str) -> Option<&[u8]> {
+        let (path, data) = self.0.first_key_value()?;
+        (self.0.len() == 1
+            && path.strip_suffix(".aux") == Some(stem)
+            && !data.split(|&byte| byte == b'\n').any(|line| {
+                line.starts_with(b"\\bibdata")
+                    || line.starts_with(b"\\bibstyle")
+                    || line.starts_with(b"\\@input")
+            }))
+        .then_some(data.as_slice())
     }
 
     pub(crate) fn digest(&self, helper: Option<Sha256Digest>) -> Sha256Digest {
@@ -112,8 +135,28 @@ impl Feedback {
         hash.finish()
     }
 
-    pub(super) fn set_output(&mut self, path: String, bytes: Vec<u8>) {
+    pub(crate) fn set_output(&mut self, path: String, bytes: Vec<u8>) {
         self.0.insert(path, bytes);
+    }
+
+    pub(crate) fn index_input(&self, stem: &str) -> Self {
+        let path = format!("{stem}.idx");
+        Self(
+            self.0
+                .get(&path)
+                .map(|data| (path, data.clone()))
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn retain_index(&mut self, stem: &str, mut generated: Self) {
+        let path = format!("{stem}.ind");
+        let bytes = generated
+            .0
+            .remove(&path)
+            .expect("successful MakeIndex output");
+        self.set_output(path, bytes);
     }
 
     pub(super) fn check_paths(
@@ -286,6 +329,17 @@ impl Feedback {
             .map(|bytes| Sha256Digest::of(bytes))
     }
 
+    pub(crate) fn repeats_biber_citations(&self, before: &Self, stem: &str) -> bool {
+        let path = format!("{stem}.bcf");
+        match (before.0.get(&path), self.0.get(&path)) {
+            (Some(before), Some(after)) => std::str::from_utf8(before)
+                .ok()
+                .zip(std::str::from_utf8(after).ok())
+                .is_some_and(|(before, after)| duplicate_citation_tail(before, after)),
+            _ => false,
+        }
+    }
+
     fn walk_aux<'a>(
         &'a self,
         path: &str,
@@ -392,9 +446,102 @@ fn unsupported(message: impl Into<String>) -> BuildError {
     BuildError::new(Stage::Build, ErrorCode::UnsupportedFeedback, message)
 }
 
+fn biber_citation_key(line: &str) -> Option<&str> {
+    let (_, content) = line.trim().strip_prefix("<bcf:citekey ")?.split_once('>')?;
+    content.strip_suffix("</bcf:citekey>")
+}
+
+fn duplicate_citation_tail(before: &str, after: &str) -> bool {
+    let mut before = before.lines();
+    let mut after = after.lines();
+    let mut cited = HashSet::new();
+    for prior in before.by_ref() {
+        let Some(mut line) = after.next() else {
+            return false;
+        };
+        if line != prior {
+            if prior.trim() != "</bcf:section>" {
+                return false;
+            }
+            while line != prior {
+                if !biber_citation_key(line).is_some_and(|key| cited.contains(key)) {
+                    return false;
+                }
+                let Some(next) = after.next() else {
+                    return false;
+                };
+                line = next;
+            }
+            return before.eq(after);
+        }
+        if prior.trim() == "</bcf:section>" {
+            cited.clear();
+        } else if let Some(key) = biber_citation_key(prior) {
+            cited.insert(key);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_feedback_requires_only_the_root_aux_without_helper_commands() {
+        let aux = |bytes: &[u8]| Feedback(BTreeMap::from([("main.aux".into(), bytes.to_vec())]));
+        let label = br"\newlabel{first}{{1}{1}}";
+        assert_eq!(
+            aux(label).root_aux_without_helpers("main"),
+            Some(&label[..])
+        );
+        assert!(
+            aux(br"\bibdata{refs}")
+                .root_aux_without_helpers("main")
+                .is_none()
+        );
+        assert!(
+            aux(br"\bibstyle{plain}")
+                .root_aux_without_helpers("main")
+                .is_none()
+        );
+        assert!(
+            aux(br"\@input{chapter.aux}")
+                .root_aux_without_helpers("main")
+                .is_none()
+        );
+        assert!(aux(br"\relax").root_aux_without_helpers("other").is_none());
+        let mut indexed = aux(br"\relax");
+        indexed.set_output("main.idx".into(), vec![]);
+        assert!(indexed.root_aux_without_helpers("main").is_none());
+    }
+
+    #[test]
+    fn biber_prediction_requires_duplicate_citations_in_the_same_section() {
+        let before = r#"<bcf:section>
+  <bcf:citekey order="1">alpha</bcf:citekey>
+</bcf:section>
+<bcf:section>
+</bcf:section>
+"#;
+        let duplicate = "  <bcf:citekey order=\"2\">alpha</bcf:citekey>\n</bcf:section>";
+        let repeated = before.replacen("</bcf:section>", duplicate, 1);
+        assert!(duplicate_citation_tail(before, &repeated));
+        assert!(!duplicate_citation_tail(
+            before,
+            &repeated.replace("2\">alpha", "2\">beta")
+        ));
+        assert!(!duplicate_citation_tail(
+            before,
+            &repeated.replace("1\">alpha", "1\">beta")
+        ));
+        let other_section = before.replace(
+            "<bcf:section>\n</bcf:section>",
+            &format!("<bcf:section>\n{duplicate}"),
+        );
+        assert!(!duplicate_citation_tail(before, &other_section));
+        assert!(!duplicate_citation_tail(before, before));
+    }
 
     #[test]
     fn bibtex_identity_ignores_labels_and_keeps_citation_order() {

@@ -77,6 +77,7 @@ Reuse a [`Runner`](src/runner/mod.rs) across builds with the same profile. For a
 ## Build from source
 
 Install Rust 1.92 or newer, a C compiler, pkg-config, and SQLite development headers (`build-essential pkg-config libsqlite3-dev` on Debian or Ubuntu).
+Use `--features bundled-sqlite` to build with the pinned SQLite version and enable background WAL checkpointing on hosts with older system libraries.
 
 ```sh
 git clone https://github.com/MohamedElashri/hlatex.git

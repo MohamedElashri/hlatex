@@ -57,5 +57,9 @@ jobs:
             found { print }
           ' CHANGELOG.md >"$notes"
           grep -q '[^[:space:]]' "$notes"
+          case "$version" in
+            *-*) channel=(--prerelease --latest=false) ;;
+            *) channel=(--latest) ;;
+          esac
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --latest --notes-file "$notes" --title "hlatex $version"
+            --verify-tag "${channel[@]}" --notes-file "$notes" --title "hlatex $version"

@@ -146,7 +146,7 @@ impl Key {
     }
 
     #[cfg(feature = "texyon-preview")]
-    pub(super) fn hot_chapter(
+    pub(super) fn hot_source(
         project: &str,
         manifest: &SnapshotManifest,
         chapter: &str,
